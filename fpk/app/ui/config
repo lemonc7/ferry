@@ -1,0 +1,15 @@
+{
+  ".url": {
+    "ferry.main": {
+      "title": "飞牛反向代理",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/ferry",
+      "gatewaySocket": "app.sock",
+      "url": "/app/ferry/",
+      "allUsers": false,
+      "control": { "accessPerm": "readonly" }
+    }
+  }
+}

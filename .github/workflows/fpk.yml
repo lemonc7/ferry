@@ -1,0 +1,81 @@
+name: Build fnOS FPK
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FNPACK_VERSION: '1.3.3'
+  FNPACK_SHA256: '1464d6aa9b995ebecb263c5ec60f0f4a7cbf45e0ce887836755fd65abd647d1e'
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain and musl linker
+        run: |
+          rustup show
+          rustup target add "$TARGET"
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Test and lint
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+      - name: Compile Linux x86-64 static binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --release --locked --target "$TARGET"
+          bin="target/$TARGET/release/ferry"
+          readelf -lW "$bin" > "$RUNNER_TEMP/ferry-elf.txt"
+          if grep -q INTERP "$RUNNER_TEMP/ferry-elf.txt"; then
+            echo 'Expected a static executable without a system dynamic loader' >&2
+            exit 1
+          fi
+      - name: Package x86 FPK
+        if: github.event_name != 'pull_request'
+        run: |
+          version=$(awk -F '[[:space:]]*=[[:space:]]*' '$1 == "version" { print $2 }' fpk/manifest)
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag must match manifest version v$version" >&2
+            exit 1
+          fi
+          stage="$RUNNER_TEMP/ferry"
+          cp -R fpk "$stage"
+          mkdir -p "$stage/app/bin" "$stage/wizard" dist
+          install -m 755 "target/$TARGET/release/ferry" "$stage/app/bin/ferry"
+          chmod 755 "$stage"/cmd/*
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o fnpack "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION}-linux-amd64"
+          echo "${FNPACK_SHA256}  fnpack" | sha256sum -c
+          chmod 755 fnpack
+          ./fnpack build -d ferry --nosign
+          mv ferry.fpk "$GITHUB_WORKSPACE/dist/ferry-$version-x86.fpk"
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum "ferry-$version-x86.fpk" > SHA256SUMS
+      - name: Upload FPK and checksum
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ferry-fpk
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
