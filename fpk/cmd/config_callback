@@ -1,5 +1,17 @@
-#!/bin/bash
+#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 
-### This script is called after the user change environment variables in application setting page.
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
+restart=false
+if "$script_dir/main" status; then
+    restart=true
+else
+    [ "$?" -eq 3 ] || exit 1
+fi
 
-exit 0
+# Validate and save before stopping the current service. Failed input keeps it running.
+"$script_dir/certificate" configure || exit 1
+if [ "$restart" = true ]; then
+    "$script_dir/main" stop && "$script_dir/main" start
+fi

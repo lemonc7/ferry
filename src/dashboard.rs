@@ -20,7 +20,6 @@ use topcoat::{
 use crate::{
     APP_PREFIX, AppState, HttpsStatus,
     gateway::{self, Admin},
-    https_dashboard,
     store::{INVALID_HOST, Rule, SaveError, canonical_host},
 };
 
@@ -31,7 +30,6 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(&home(), get(show))
         .route(&manage(), post(submit))
-        .route(&format!("{APP_PREFIX}/https"), post(https_dashboard::save))
         .route(&stylesheet_path(), get(stylesheet))
         .route(&format!("{APP_PREFIX}/assets/app.js"), get(script))
         .route(&format!("{APP_PREFIX}/assets/icon.png"), get(icon))
@@ -39,7 +37,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route_layer(middleware::from_fn(gateway::require_admin))
 }
 
-pub(crate) fn home() -> String {
+fn home() -> String {
     format!("{APP_PREFIX}/")
 }
 
@@ -47,7 +45,7 @@ fn manage() -> String {
     format!("{APP_PREFIX}/manage")
 }
 
-pub(crate) fn stylesheet_path() -> String {
+fn stylesheet_path() -> String {
     format!("{APP_PREFIX}/assets/app.css")
 }
 
@@ -75,11 +73,11 @@ fn csrf_mac(key: &[u8; 32], admin: Admin) -> CsrfMac {
     mac
 }
 
-pub(crate) fn csrf_token(key: &[u8; 32], admin: Admin) -> String {
+fn csrf_token(key: &[u8; 32], admin: Admin) -> String {
     hex::encode(csrf_mac(key, admin).finalize().into_bytes())
 }
 
-pub(crate) fn valid_csrf(key: &[u8; 32], admin: Admin, token: &str) -> bool {
+fn valid_csrf(key: &[u8; 32], admin: Admin, token: &str) -> bool {
     let mut decoded = [0; 32];
     hex::decode_to_slice(token, &mut decoded).is_ok()
         && csrf_mac(key, admin).verify_slice(&decoded).is_ok()
@@ -98,7 +96,6 @@ struct Page {
     stale: bool,
     error: String,
     rules_error: Option<std::sync::Arc<str>>,
-    settings: Option<Result<https_dashboard::SettingsView, String>>,
 }
 
 struct Editor {
@@ -121,22 +118,7 @@ impl Page {
             stale: false,
             error: String::new(),
             rules_error: None,
-            settings: None,
         }
-    }
-
-    async fn load_settings(
-        &mut self,
-        state: &AppState,
-        admin: Admin,
-        draft: Option<https_dashboard::HttpsForm>,
-        error: Option<String>,
-    ) {
-        let settings = https_dashboard::SettingsView::load(state, admin, draft, error).await;
-        if let Err(error) = &settings {
-            tracing::error!(%error, "Unable to read HTTPS settings");
-        }
-        self.settings = Some(settings);
     }
 
     async fn render(self) -> topcoat::Result<String> {
@@ -156,14 +138,8 @@ impl Page {
                 <body>
                     <main class="dashboard">
                         (app_header(cx, page.rules_error.is_none()))
-                        if let Some(settings) = &page.settings {
-                            match settings {
-                                Ok(settings) => { (settings.view(cx)) }
-                                Err(error) => { <p class="message error" role="alert">"无法读取 HTTPS 设置："(error.as_str())</p> }
-                            }
-                        }
                         if let HttpsStatus::Failed(reason) = &page.https {
-                            <p class="message error" role="alert">"HTTPS 未启动："(reason.as_ref())"。修正后重启应用。"</p>
+                            <p class="message error" role="alert">"HTTPS 未启动："(reason.as_ref())"。请在飞牛应用设置中检查证书与端口。"</p>
                         }
                         if let Some(reason) = &page.rules_error {
                             <div class="message error" role="alert">
@@ -201,11 +177,11 @@ impl Page {
     }
 }
 
-pub(crate) fn home_redirect() -> Response {
+fn home_redirect() -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Redirect::to(&home())).into_response()
 }
 
-pub(crate) fn html_response(status: StatusCode, body: String) -> Response {
+fn html_response(status: StatusCode, body: String) -> Response {
     (
         status,
         [
@@ -240,7 +216,7 @@ fn editor_view<'a>(cx: &'a Cx, page: &'a Page, draft: &'a Editor) -> topcoat::vi
                 <fieldset disabled=(page.stale) class="field-grid">
                     <label>"服务名称"<input name="name" value=(draft.rule.name.as_str()) placeholder="媒体库" required="" autofocus=""></label>
                     <label>"域名"<input class="mono" name="host" value=(draft.rule.host.as_str()) placeholder="media.example.com" maxlength="253" autocapitalize="none" spellcheck="false" required=""></label>
-                    <label class="wide">"目标地址"<input class="mono" type="url" name="upstream" value=(draft.rule.upstream.as_str()) placeholder="http://192.168.1.20:8096" required=""></label>
+                    <label>"目标地址"<input class="mono" type="url" name="upstream" value=(draft.rule.upstream.as_str()) placeholder="http://192.168.1.20:8096" required=""></label>
                     <input type="hidden" name="enabled" value=(if draft.rule.enabled { "1" } else { "" })>
                 </fieldset>
                 <div class="dialog-actions">
@@ -333,7 +309,7 @@ fn row_view<'a>(cx: &'a Cx, page: &'a Page, rule: &'a Rule) -> topcoat::view::Bo
     }.boxed()
 }
 
-pub(crate) fn message(status: StatusCode, text: &'static str) -> Response {
+fn message(status: StatusCode, text: &'static str) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], text).into_response()
 }
 
@@ -393,7 +369,6 @@ async fn show(
         Err(reason) => {
             let mut page = Page::new(vec![], String::new(), token, state.https.clone());
             page.rules_error = Some(reason.clone());
-            page.load_settings(&state, admin, None, None).await;
             return page.render_status(StatusCode::OK).await;
         }
     };
@@ -432,34 +407,7 @@ async fn show(
     if missing {
         page.error = "这条规则已不存在，请从当前列表选择。".into();
     }
-    page.load_settings(&state, admin, None, None).await;
     page.render_status(StatusCode::OK).await
-}
-
-pub(crate) async fn https_response(
-    state: AppState,
-    admin: Admin,
-    draft: https_dashboard::HttpsForm,
-    status: StatusCode,
-    error: String,
-) -> Response {
-    let (rules, revision) = state
-        .store
-        .as_ref()
-        .map(|store| store.snapshot())
-        .unwrap_or_default();
-    let mut page = Page::new(
-        rules,
-        revision,
-        csrf_token(&state.csrf_key, admin),
-        state.https.clone(),
-    );
-    if let Err(reason) = &state.store {
-        page.rules_error = Some(reason.clone());
-    }
-    page.load_settings(&state, admin, Some(draft), Some(error))
-        .await;
-    page.render_status(status).await
 }
 
 #[derive(Default, Deserialize)]
@@ -596,7 +544,6 @@ async fn submit(
         page.error.push(' ');
         page.error.push_str(STALE);
     }
-    page.load_settings(&state, admin, None, None).await;
     page.render_status(status).await
 }
 

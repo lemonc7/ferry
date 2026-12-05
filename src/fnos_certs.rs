@@ -10,9 +10,9 @@ use std::{
 type Pair = (PathBuf, PathBuf);
 
 // 证书索引文件
-const FNOS_INDEX: &str = "/usr/trim/etc/network_cert_all.conf";
+pub(crate) const FNOS_INDEX: &str = "/usr/trim/etc/network_cert_all.conf";
 // 允许使用的证书目录
-const FNOS_CERT_DIR: &str = "/usr/trim/var/trim_connect/ssls";
+pub(crate) const FNOS_CERT_DIR: &str = "/usr/trim/var/trim_connect/ssls";
 // 索引最大读取大小
 const INDEX_LIMIT: u64 = 1024 * 1024;
 
@@ -54,25 +54,6 @@ impl FnosCertificate {
         self.valid_from.is_none_or(|start| u128::from(start) <= now)
             && self.valid_to.is_none_or(|end| now < u128::from(end))
     }
-}
-
-pub(crate) fn domains() -> io::Result<Vec<String>> {
-    listed_domains(Path::new(FNOS_INDEX), current_time_ms()?)
-}
-
-fn listed_domains(index: &Path, now: u128) -> io::Result<Vec<String>> {
-    let mut domains = read_index(index)?
-        .into_iter()
-        // 排除无效的记录
-        .filter(|record| record.is_current(now))
-        // 规范化域名
-        .filter_map(|record| normalize_domain(&record.domain?))
-        .collect::<Vec<_>>();
-
-    domains.sort_unstable();
-    domains.dedup();
-
-    Ok(domains)
 }
 
 pub(crate) fn normalize_domain(domain: &str) -> Option<String> {
@@ -138,25 +119,6 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn certificate_catalog_only_returns_current_domain_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = dir.path().join("network_cert_all.conf");
-        fs::write(
-            &index,
-            json!([
-                {"domain":"*.Example.test", "privateKey":"/unreadable/key.pem", "validTo":20},
-                {"domain":"*.example.test", "validTo":20},
-                {"domain":"expired.example.test", "validTo":9},
-                {"domain":"future.example.test", "validFrom":11},
-                {"domain":"not a hostname"}
-            ])
-            .to_string(),
-        )
-        .unwrap();
-        assert_eq!(listed_domains(&index, 10).unwrap(), ["*.example.test"]);
-    }
 
     #[test]
     fn reads_current_fullchain_and_tracks_index_path_rotation() {

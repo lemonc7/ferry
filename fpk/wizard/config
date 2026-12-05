@@ -1,0 +1,36 @@
+[
+  {
+    "stepTitle": "Ferry 设置",
+    "items": [
+      {
+        "type": "text",
+        "field": "wizard_certificate",
+        "label": "飞牛系统证书名称",
+        "initValue": "",
+        "helpText": "填写已申请的证书名称，例如 *.example.com。",
+        "rules": [
+          {
+            "required": true,
+            "message": "请填写飞牛系统证书名称"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_https_port",
+        "label": "统一 HTTPS 端口",
+        "initValue": "443",
+        "rules": [
+          {
+            "required": true,
+            "message": "请填写 HTTPS 端口"
+          },
+          {
+            "pattern": "^[0-9]{1,5}$",
+            "message": "请输入有效端口号"
+          }
+        ]
+      }
+    ]
+  }
+]

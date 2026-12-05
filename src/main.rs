@@ -1,10 +1,10 @@
+mod certificate_access;
 mod config_io;
 mod dashboard;
 mod fnos_certs;
 mod gateway;
 mod http_redirect;
 mod https_config;
-mod https_dashboard;
 mod proxy;
 mod store;
 mod tls;
@@ -41,7 +41,6 @@ pub(crate) struct AppState {
     pub(crate) store: Result<Arc<Store>, Arc<str>>,
     pub(crate) csrf_key: [u8; 32],
     pub(crate) https: HttpsStatus,
-    pub(crate) https_settings: Arc<https_config::HttpsSettings>,
 }
 
 #[derive(Clone)]
@@ -107,8 +106,19 @@ async fn main() -> ExitCode {
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "Starting Ferry");
-    match run().await {
+    let arguments: Vec<_> = env::args().skip(1).collect();
+    let result = match arguments.as_slice() {
+        [] => {
+            tracing::info!(version = env!("CARGO_PKG_VERSION"), "Starting Ferry");
+            run().await
+        }
+        [command] => certificate_access::run(command),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Ferry arguments",
+        )),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!(error = %err, "Ferry stopped with an error");
@@ -160,7 +170,6 @@ async fn run() -> io::Result<()> {
         store,
         csrf_key,
         https,
-        https_settings: Arc::new(https_config::HttpsSettings::new(https_file)),
     });
     let (stop, stopped) = watch::channel(());
     let stopped_data = stopped.clone();

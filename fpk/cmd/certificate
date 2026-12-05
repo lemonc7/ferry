@@ -1,0 +1,22 @@
+#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
+bin="$script_dir/ferry"
+
+# Root must never execute application-user-writable code. Keep the executable
+# with the protected lifecycle files, separate from the writable gateway socket.
+check_path="$bin"
+while :; do
+    owner=$(stat -c '%u' -- "$check_path") || exit 1
+    mode=$(stat -c '%a' -- "$check_path") || exit 1
+    if [ "$owner" != 0 ] || [ "$((0$mode & 022))" -ne 0 ] || [ -L "$check_path" ]; then
+        printf '%s\n' '证书授权程序及其父目录必须由 root 所有，且应用用户不可修改。' >&2
+        exit 1
+    fi
+    [ "$check_path" = / ] && break
+    check_path=$(dirname -- "$check_path")
+done
+
+exec "$bin" "$@" 2>>"${TRIM_TEMP_LOGFILE:-/dev/stderr}"

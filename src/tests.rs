@@ -12,7 +12,6 @@ fn state(dir: &std::path::Path) -> AppState {
         store: Ok(Arc::new(
             store::Store::open(dir.join("rules.json"), engine).unwrap(),
         )),
-        https_settings: Arc::new(https_config::HttpsSettings::new(dir.join("https.json"))),
         csrf_key: [12; 32],
         https: HttpsStatus::Disabled,
     }
@@ -34,7 +33,6 @@ async fn administrator_is_required_on_all_mounted_routes() {
         ("GET", "/app/ferry/assets/app.css"),
         ("GET", "/app/ferry/assets/icon.png"),
         ("GET", "/app/ferry/assets/app.js"),
-        ("POST", "/app/ferry/https"),
         ("POST", "/app/ferry/manage"),
     ] {
         for identity in [None, Some("false"), Some("true,false")] {
@@ -94,6 +92,7 @@ async fn management_router_has_no_data_routes_or_json_api() {
         "/app/ferry/p/local/",
         "/app/ferry/p/local/path",
         "/app/ferry/api/rules",
+        "/app/ferry/https",
     ] {
         let response = router
             .clone()
@@ -110,7 +109,7 @@ async fn management_router_has_no_data_routes_or_json_api() {
 }
 
 #[tokio::test]
-async fn single_page_contains_https_settings_and_four_rule_columns() {
+async fn single_page_contains_only_four_rule_columns() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = state(dir.path());
     state.https = HttpsStatus::Listening("0.0.0.0:443".parse().unwrap());
@@ -132,7 +131,20 @@ async fn single_page_contains_https_settings_and_four_rule_columns() {
     let router = app(state);
     let html = dashboard(&router, "/app/ferry/").await;
     assert!(html.contains("<title>Ferry</title>"));
-    assert!(html.contains("id=\"https-form\""));
+    assert!(!html.contains("id=\"https-form\""));
+    assert!(!html.contains("HTTPS 端口"));
+    assert!(!html.contains("飞牛系统证书"));
+    let removed = router
+        .clone()
+        .oneshot(
+            admin_request("/app/ferry/https")
+                .method("POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::NOT_FOUND);
     assert_eq!(html.matches("scope=\"col\"").count(), 4);
     assert!(html.contains("role=\"switch\""));
     assert!(html.contains("aria-checked=\"true\""));
@@ -254,114 +266,6 @@ async fn dashboard_crud_validates_csrf_hosts_and_stale_revisions_without_javascr
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert!(state.store.as_ref().unwrap().snapshot().0.is_empty());
-}
-
-#[tokio::test]
-async fn https_settings_require_csrf_and_a_readable_system_certificate() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("https.json");
-    let router = app(state(dir.path()));
-    let html = dashboard(&router, "/app/ferry/").await;
-    assert!(html.contains("飞牛系统证书"));
-    assert!(html.contains("HTTPS 端口"));
-    assert!(!html.contains("HTTP → HTTPS"));
-    for removed in [
-        "name=\"enabled\"",
-        "name=\"listen\"",
-        "name=\"public_port\"",
-        "name=\"redirect_mode\"",
-        "name=\"domains\"",
-    ] {
-        assert!(!html.contains(removed));
-    }
-    let token = https_field(&html, "csrf");
-    let revision = https_field(&html, "revision");
-    let post = |token: &str, certificate: &str| {
-        admin_request("/app/ferry/https")
-            .method("POST")
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(format!(
-                "csrf={token}&revision={revision}&port=9443&certificate={certificate}"
-            )))
-            .unwrap()
-    };
-    assert_eq!(
-        router
-            .clone()
-            .oneshot(post("invalid", ""))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert!(!path.exists());
-    for certificate in ["", "nonexistent-ferry-test.invalid"] {
-        assert_eq!(
-            router
-                .clone()
-                .oneshot(post(token, certificate))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
-        assert!(!path.exists());
-    }
-    assert!(open_data_listener(&path).await.unwrap().is_none());
-}
-
-#[tokio::test]
-async fn stale_https_form_keeps_draft_and_requires_reloading_latest_settings() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("https.json");
-    let router = app(state(dir.path()));
-    let html = dashboard(&router, "/app/ferry/").await;
-    let token = https_field(&html, "csrf");
-    let revision = https_field(&html, "revision");
-    let post = |revision: &str| {
-        admin_request("/app/ferry/https")
-            .method("POST")
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(format!("csrf={token}&revision={revision}&port=7443&certificate=nonexistent-ferry-test.invalid")))
-            .unwrap()
-    };
-    // Simulate a newer configuration saved while the original page was open.
-    https_config::HttpsConfig::new(9443, "*.example.test".into())
-        .unwrap()
-        .save(&path)
-        .unwrap();
-    let original = fs::read(&path).unwrap();
-    let response = router.clone().oneshot(post(revision)).await.unwrap();
-    assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
-    let draft = read_html(response).await;
-    assert!(draft.contains("<fieldset disabled"));
-    assert!(draft.contains("重新加载最新设置"));
-    assert!(draft.contains("value=\"7443\""));
-    assert_eq!(https_field(&draft, "revision"), revision);
-    assert_eq!(fs::read(&path).unwrap(), original);
-    assert_eq!(
-        router
-            .clone()
-            .oneshot(post(https_field(&draft, "revision")))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::PRECONDITION_FAILED
-    );
-    let latest = dashboard(&router, "/app/ferry/").await;
-    assert!(!latest.contains("<fieldset disabled"));
-    assert_ne!(https_field(&latest, "revision"), revision);
-    // With a fresh revision, certificate validation is reached. A missing
-    // system certificate must still leave the existing file untouched.
-    assert_eq!(
-        router
-            .oneshot(post(https_field(&latest, "revision")))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNPROCESSABLE_ENTITY
-    );
-    assert_eq!(fs::read(&path).unwrap(), original);
 }
 
 #[tokio::test]
@@ -492,15 +396,12 @@ async fn invalid_rules_leave_management_accessible_without_writing_rules() {
     fs::write(&path, "invalid rules").unwrap();
     let clean = tempfile::tempdir().unwrap();
     let mut state = state(clean.path());
-    state.https_settings = Arc::new(https_config::HttpsSettings::new(
-        dir.path().join("https.json"),
-    ));
     state.store = open_rules(dir.path());
     assert!(state.store.is_err());
     let router = app(state);
     let html = dashboard(&router, "/app/ferry/?new=1").await;
     assert!(html.contains("无法加载代理规则"));
-    assert!(html.contains("HTTPS 设置"));
+    assert!(!html.contains("id=\"https-form\""));
     assert!(!html.contains("新建服务"));
     assert_eq!(fs::read_to_string(path).unwrap(), "invalid rules");
 }
@@ -544,11 +445,6 @@ fn field<'a>(html: &'a str, name: &str) -> &'a str {
         .find("id=\"rule-form\"")
         .or_else(|| html.find("data-rule-form=\"\""))
         .expect("missing rule form");
-    input_field(html[start..].split("</form>").next().unwrap(), name)
-}
-
-fn https_field<'a>(html: &'a str, name: &str) -> &'a str {
-    let start = html.find("id=\"https-form\"").expect("missing HTTPS form");
     input_field(html[start..].split("</form>").next().unwrap(), name)
 }
 

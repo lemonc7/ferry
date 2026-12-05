@@ -1,5 +1,6 @@
-#!/bin/bash
+#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 
-### This script is called after the user installs the application.
-
-exit 0
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
+"$script_dir/certificate" configure

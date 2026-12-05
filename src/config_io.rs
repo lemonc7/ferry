@@ -49,6 +49,15 @@ pub(crate) fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 
 // 通过临时文件替换配置
 pub(crate) fn write_json(path: &Path, value: &impl Serialize, limit: u64) -> io::Result<()> {
+    write_json_owned(path, value, limit, None)
+}
+
+pub(crate) fn write_json_owned(
+    path: &Path,
+    value: &impl Serialize,
+    limit: u64,
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
     // 生成完全JSON, 检查大小
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
@@ -68,6 +77,10 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize, limit: u64) -> io:
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     // 写入完整内容
     temp.write_all(&bytes)?;
+    // Set ownership on the open temporary file, never through a replaceable path.
+    if let Some((uid, gid)) = owner {
+        std::os::unix::fs::fchown(temp.as_file(), Some(uid), Some(gid))?;
+    }
     // 同步文件
     temp.as_file().sync_all()?;
     // 原子替换目标文件

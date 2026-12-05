@@ -13,10 +13,18 @@ fail() {
 }
 
 case "${wizard_data_action:-keep}" in
-    keep) exit 0 ;;
+    keep) ;;
     delete) ;;
     *) fail '无法识别卸载数据选项。' ;;
 esac
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || fail '无法定位服务控制脚本。'
+# Stop and revoke even when application configuration is retained.
+if [ "${wizard_data_action:-keep}" = keep ]; then
+    "$script_dir/main" stop || fail '服务未能停止，未撤销证书授权。'
+    "$script_dir/certificate" revoke-certificates || fail '证书 ACL 清理失败。'
+    exit 0
+fi
 
 [ -n "${TRIM_APPDEST_VOL:-}" ] || fail '缺少应用存储空间路径，未删除数据。'
 volume=$(CDPATH= cd -- "$TRIM_APPDEST_VOL" && pwd -P) || fail '无法读取应用存储空间，未删除数据。'
@@ -43,10 +51,11 @@ etc_dir=$(checked_dir "${TRIM_PKGETC:-}" '@appconf') || exit 1
 tmp_dir=$(checked_dir "${TRIM_PKGTMP:-}" '@apptemp') || exit 1
 home_dir=$(checked_dir "${TRIM_PKGHOME:-}" '@apphome') || exit 1
 
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || fail '无法定位服务控制脚本。'
 if [ -d "$var_dir" ]; then
     "$script_dir/main" stop || fail '服务未能停止，未删除应用数据。'
 fi
+
+"$script_dir/certificate" revoke-certificates || fail '证书 ACL 清理失败，未删除应用数据。'
 
 for data_dir in "$var_dir" "$etc_dir" "$tmp_dir" "$home_dir"; do
     [ -d "$data_dir" ] || continue

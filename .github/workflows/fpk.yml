@@ -49,10 +49,11 @@ jobs:
           rustup show
           rustup target add "$TARGET"
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y musl-tools acl
       - name: Test and lint
         run: |
           for script in fpk/cmd/*; do sh -n "$script"; done
+          for wizard in fpk/wizard/*; do python3 -m json.tool "$wizard" > /dev/null; done
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --all-targets
@@ -75,9 +76,10 @@ jobs:
         run: |
           stage="$RUNNER_TEMP/ferry"
           cp -R fpk "$stage"
-          mkdir -p "$stage/app/bin" "$stage/wizard" dist
-          install -m 755 "target/$TARGET/release/ferry" "$stage/app/bin/ferry"
+          mkdir -p "$stage/wizard" dist
+          install -m 755 "target/$TARGET/release/ferry" "$stage/cmd/ferry"
           chmod 755 "$stage"/cmd/*
+          sudo chown -R root:root "$stage/cmd"
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o fnpack "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION}-linux-amd64"
           echo "${FNPACK_SHA256}  fnpack" | sha256sum -c

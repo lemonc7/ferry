@@ -31,7 +31,7 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 use crate::config_io::read_regular;
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const MAX_FULLCHAIN_BYTES: u64 = 256 * 1024;

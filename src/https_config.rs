@@ -1,90 +1,13 @@
+use crate::{
+    config_io::{read_regular, write_json_owned},
+    fnos_certs,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::Mutex,
 };
-
-use crate::{
-    config_io::{read_regular, write_json},
-    fnos_certs, tls,
-};
-use sha2::{Digest, Sha256};
-
 const CONFIG_LIMIT: u64 = 32 * 1024;
-
-pub(crate) struct HttpsSettings {
-    path: PathBuf,
-    writer: Mutex<()>,
-}
-
-pub(crate) struct SettingsSnapshot {
-    pub revision: String,
-    pub config: io::Result<Option<HttpsConfig>>,
-}
-
-#[derive(Debug)]
-pub(crate) enum SettingsError {
-    Stale,
-    Invalid(io::Error),
-    Io(io::Error),
-}
-
-impl HttpsSettings {
-    pub(crate) fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            writer: Mutex::new(()),
-        }
-    }
-
-    // 读取配置, 同时记录版本
-    pub(crate) fn snapshot(&self) -> io::Result<SettingsSnapshot> {
-        match read_regular(&self.path, CONFIG_LIMIT) {
-            Ok(bytes) => Ok(SettingsSnapshot {
-                revision: hex::encode(Sha256::digest(&bytes)),
-                config: HttpsConfig::decode(&bytes).map(Some),
-            }),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(SettingsSnapshot {
-                revision: "missing".into(),
-                config: Ok(None),
-            }),
-            Err(err) => Err(err),
-        }
-    }
-
-    // 保存前验证证书确实可用
-    pub(crate) fn save(&self, config: HttpsConfig, revision: &str) -> Result<(), SettingsError> {
-        self.save_with(config, revision, |config| {
-            config
-                .certificate_paths()
-                .and_then(tls::load_config)
-                .map(|_| ())
-        })
-    }
-
-    fn save_with(
-        &self,
-        mut config: HttpsConfig,
-        revision: &str,
-        validate_certificate: impl FnOnce(&HttpsConfig) -> io::Result<()>,
-    ) -> Result<(), SettingsError> {
-        // 取得写锁
-        let _writer = self.writer.lock().expect("HTTPS settings lock poisoned");
-        // 重新读取当前版本
-        let current = self.snapshot().map_err(SettingsError::Io)?;
-        // 页面版本过期
-        if revision != current.revision {
-            return Err(SettingsError::Stale);
-        }
-        // 检查配置
-        config.normalize().map_err(SettingsError::Invalid)?;
-        // 检查证书
-        validate_certificate(&config).map_err(SettingsError::Invalid)?;
-        // 写入配置文件
-        config.save(&self.path).map_err(SettingsError::Io)
-    }
-}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -111,7 +34,7 @@ impl HttpsConfig {
         Ok(config)
     }
 
-    // 从管理页表单构建
+    // 从飞牛安装或配置向导构建
     pub(crate) fn new(port: u16, certificate: String) -> io::Result<Self> {
         let mut config = Self { port, certificate };
 
@@ -140,8 +63,13 @@ impl HttpsConfig {
         (self.port == 443).then_some(80)
     }
 
+    pub(crate) fn save_for(&self, path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+        write_json_owned(path, self, CONFIG_LIMIT, Some((uid, gid)))
+    }
+
+    #[cfg(test)]
     pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
-        write_json(path, self, CONFIG_LIMIT)
+        write_json_owned(path, self, CONFIG_LIMIT, None)
     }
 }
 
@@ -154,99 +82,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
-
-    fn config(port: u16) -> HttpsConfig {
-        HttpsConfig::new(port, "*.example.test".into()).unwrap()
-    }
-
-    // The fnOS index is unavailable on development machines. Keep the actual
-    // transaction and substitute only the platform certificate validation.
-    fn save(settings: &HttpsSettings, port: u16, revision: &str) -> Result<(), SettingsError> {
-        settings.save_with(config(port), revision, |_| Ok(()))
-    }
-
-    #[test]
-    fn concurrent_saves_accept_only_one_version() {
-        use std::sync::{Arc, Barrier};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("https.json");
-        let settings = Arc::new(HttpsSettings::new(path.clone()));
-        let revision = settings.snapshot().unwrap().revision;
-        let barrier = Arc::new(Barrier::new(2));
-        let results = std::thread::scope(|scope| {
-            let handles: Vec<_> = [443, 9443]
-                .into_iter()
-                .map(|port| {
-                    let settings = settings.clone();
-                    let revision = revision.clone();
-                    let barrier = barrier.clone();
-                    scope.spawn(move || {
-                        barrier.wait();
-                        (port, save(&settings, port, &revision))
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap())
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(
-            results.iter().filter(|(_, result)| result.is_ok()).count(),
-            1
-        );
-        assert_eq!(
-            results
-                .iter()
-                .filter(|(_, result)| matches!(result, Err(SettingsError::Stale)))
-                .count(),
-            1
-        );
-        let winner = results.iter().find(|(_, result)| result.is_ok()).unwrap().0;
-        assert_eq!(HttpsConfig::open(&path).unwrap().unwrap().port, winner);
-    }
-
-    #[test]
-    fn external_edits_and_invalid_updates_do_not_overwrite_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("https.json");
-        let settings = HttpsSettings::new(path.clone());
-        let initial = settings.snapshot().unwrap().revision;
-        config(443).save(&path).unwrap();
-        let original = fs::read(&path).unwrap();
-        assert!(matches!(
-            save(&settings, 9443, &initial),
-            Err(SettingsError::Stale)
-        ));
-        assert_eq!(fs::read(&path).unwrap(), original);
-
-        let snapshot = settings.snapshot().unwrap();
-        let mut invalid = config(9443);
-        invalid.port = 0;
-        assert!(matches!(
-            settings.save_with(invalid, &snapshot.revision, |_| Ok(())),
-            Err(SettingsError::Invalid(_))
-        ));
-        assert!(matches!(
-            settings.save_with(config(9443), &snapshot.revision, |_| Err(io::Error::other(
-                "unreadable certificate"
-            ))),
-            Err(SettingsError::Invalid(_))
-        ));
-        assert_eq!(fs::read(&path).unwrap(), original);
-
-        // A malformed file can be deliberately repaired from its own snapshot,
-        // but a stale page must not overwrite it.
-        fs::write(&path, b"invalid JSON").unwrap();
-        assert!(matches!(
-            save(&settings, 9443, &snapshot.revision),
-            Err(SettingsError::Stale)
-        ));
-        let broken = settings.snapshot().unwrap();
-        assert!(broken.config.is_err());
-        save(&settings, 9443, &broken.revision).unwrap();
-        assert_eq!(HttpsConfig::open(&path).unwrap().unwrap().port, 9443);
-    }
 
     #[test]
     fn config_requires_one_certificate_and_a_valid_unified_port() {
@@ -273,5 +108,26 @@ mod tests {
             assert_eq!(config.certificate, "*.example.test");
             assert_eq!(config.port, port);
         }
+    }
+
+    #[test]
+    fn lifecycle_save_assigns_the_open_file_owner_without_following_target_links() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let owner = fs::metadata(dir.path()).unwrap();
+        let original = dir.path().join("other.json");
+        fs::write(&original, "unchanged").unwrap();
+        let path = dir.path().join("https.json");
+        symlink(&original, &path).unwrap();
+        HttpsConfig::new(9443, "*.example.test".into())
+            .unwrap()
+            .save_for(&path, owner.uid(), owner.gid())
+            .unwrap();
+        assert_eq!(fs::read_to_string(original).unwrap(), "unchanged");
+        let saved = fs::symlink_metadata(&path).unwrap();
+        assert!(saved.is_file());
+        assert_eq!((saved.uid(), saved.gid()), (owner.uid(), owner.gid()));
+        assert_eq!(saved.permissions().mode() & 0o777, 0o600);
+        assert_eq!(HttpsConfig::open(&path).unwrap().unwrap().port, 9443);
     }
 }

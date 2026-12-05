@@ -12,7 +12,8 @@ fail() {
 }
 
 [ -n "${TRIM_APPDEST:-}" ] && [ -d "${TRIM_PKGVAR:-}" ] || fail '缺少飞牛应用运行目录。'
-bin="$TRIM_APPDEST/bin/ferry"
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || fail '无法定位服务程序。'
+bin="$script_dir/ferry"
 pid_file="$TRIM_PKGVAR/service.pid"
 log_file="$TRIM_PKGVAR/ferry.log"
 
@@ -23,6 +24,13 @@ if [ "$(id -u)" = '0' ]; then
     package_uid=$(id -u "$TRIM_USERNAME") || fail '找不到飞牛应用用户。'
     [ "$package_uid" != '0' ] || fail '应用服务不能以 root 用户运行。'
     command -v setpriv >/dev/null 2>&1 || fail '找不到 setpriv，无法以应用用户绑定 80/443 端口。'
+    if [ "${1:-}" = start ]; then
+        [ -x "$bin" ] || fail '后端程序缺失或不可执行。'
+        # A certificate failure must leave the management page available for diagnosis.
+        if ! "$script_dir/certificate" prepare-certificates; then
+            printf '%s\n' '证书授权检查失败，继续启动管理页；请检查飞牛应用设置。' >&2
+        fi
+    fi
     exec setpriv --reuid="$TRIM_USERNAME" --regid="$TRIM_GROUPNAME" --init-groups \
         --bounding-set=-all,+net_bind_service --inh-caps=-all,+net_bind_service \
         --ambient-caps=-all,+net_bind_service --no-new-privs "$0" "$@"
