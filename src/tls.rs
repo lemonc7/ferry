@@ -148,19 +148,18 @@ impl DataListener {
                 match read_config(Arc::clone(&source), Some(loaded.clone())).await {
                     Ok(next) => {
                         last_error = None;
-                        if !Arc::ptr_eq(&next.config, &loaded.config)
-                            && publish.send(Arc::clone(&next.config)).is_err()
-                        {
-                            break;
+                        if !Arc::ptr_eq(&next.config, &loaded.config) {
+                            if publish.send(Arc::clone(&next.config)).is_err() {
+                                break;
+                            }
+                            tracing::info!("TLS certificate reloaded");
                         }
                         loaded = next;
                     }
                     Err(err) => {
                         let error = err.to_string();
                         if last_error.as_ref() != Some(&error) {
-                            eprintln!(
-                                "refresh data TLS certificate (keeping last good certificate): {error}"
-                            );
+                            tracing::warn!(%error, "Unable to refresh TLS certificate; keeping last good certificate");
                             last_error = Some(error);
                         }
                     }
@@ -192,7 +191,7 @@ impl Listener for DataListener {
                     match result {
                         Ok(Some(connection)) => return connection,
                         Ok(None) => (),
-                        Err(err) => eprintln!("data TLS handshake task failed: {err}"),
+                        Err(err) => tracing::warn!(error = %err, "TLS handshake task failed"),
                     }
                 }
                 result = async {
@@ -219,7 +218,13 @@ impl Listener for DataListener {
                                             return Some(DataStream::Http(tcp));
                                         }
                                     }
-                                    let tls = acceptor.accept(tcp).await.ok()?;
+                                    let tls = match acceptor.accept(tcp).await {
+                                        Ok(tls) => tls,
+                                        Err(error) => {
+                                            tracing::debug!(%peer, %error, "TLS handshake rejected");
+                                            return None;
+                                        }
+                                    };
                                     tls.get_ref().1.server_name()?;
                                     Some(DataStream::Tls(Box::new(tls)))
                                 }).await.ok()??;
@@ -227,7 +232,7 @@ impl Listener for DataListener {
                             });
                         }
                         Err(err) => {
-                            eprintln!("accept data TLS connection: {err}");
+                            tracing::warn!(error = %err, "Unable to accept proxy connection");
                             self.accept_after = Instant::now() + Duration::from_secs(1);
                         }
                     }

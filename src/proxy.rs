@@ -242,6 +242,9 @@ async fn dispatch(
         Err(never) => match never {},
     };
 
+    if response.status().is_server_error() {
+        tracing::warn!(%host, status = response.status().as_u16(), "Upstream returned server error");
+    }
     sanitize_response(response)
 }
 

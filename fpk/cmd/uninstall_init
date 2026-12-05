@@ -1,5 +1,56 @@
-#!/bin/bash
+#!/bin/sh
 
-### This script is called after the user uninstalls the application.
+# The wizard choice is available before application files are removed.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+fail() {
+    printf '%s\n' "$1" >&2
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$1" >> "$TRIM_TEMP_LOGFILE"
+    fi
+    exit 1
+}
+
+case "${wizard_data_action:-keep}" in
+    keep) exit 0 ;;
+    delete) ;;
+    *) fail '无法识别卸载数据选项。' ;;
+esac
+
+[ -n "${TRIM_APPDEST_VOL:-}" ] || fail '缺少应用存储空间路径，未删除数据。'
+volume=$(CDPATH= cd -- "$TRIM_APPDEST_VOL" && pwd -P) || fail '无法读取应用存储空间，未删除数据。'
+[ "$volume" != '/' ] || fail '应用存储空间路径无效，未删除数据。'
+
+# Follow the system-provided directory link, then require the exact app path.
+# Never follow symlinks inside that directory while deleting its contents.
+checked_dir() {
+    expected="$volume/$2/ferry"
+    [ -n "$1" ] || fail '缺少应用数据目录，未删除数据。'
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+        parent=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd -P) || fail '无法读取应用数据父目录，未删除数据。'
+        actual="$parent/$(basename -- "$1")"
+    else
+        actual=$(CDPATH= cd -- "$1" && pwd -P) || fail '无法读取应用数据目录，未删除数据。'
+    fi
+    [ "$actual" = "$expected" ] || fail '应用数据目录不属于 Ferry，未删除数据。'
+    printf '%s\n' "$actual"
+}
+
+# Validate all directories before stopping or deleting anything.
+var_dir=$(checked_dir "${TRIM_PKGVAR:-}" '@appdata') || exit 1
+etc_dir=$(checked_dir "${TRIM_PKGETC:-}" '@appconf') || exit 1
+tmp_dir=$(checked_dir "${TRIM_PKGTMP:-}" '@apptemp') || exit 1
+home_dir=$(checked_dir "${TRIM_PKGHOME:-}" '@apphome') || exit 1
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || fail '无法定位服务控制脚本。'
+if [ -d "$var_dir" ]; then
+    "$script_dir/main" stop || fail '服务未能停止，未删除应用数据。'
+fi
+
+for data_dir in "$var_dir" "$etc_dir" "$tmp_dir" "$home_dir"; do
+    [ -d "$data_dir" ] || continue
+    find "$data_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || fail '应用数据清理失败，请检查目录权限。'
+done
 
 exit 0

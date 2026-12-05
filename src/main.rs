@@ -47,7 +47,7 @@ pub(crate) struct AppState {
 #[derive(Clone)]
 pub(crate) enum HttpsStatus {
     Disabled,
-    Listening(SocketAddr, SocketAddr),
+    Listening(SocketAddr),
     Failed(Arc<str>),
 }
 
@@ -93,10 +93,25 @@ fn redirect_app(state: DataState) -> Router {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let level = env::var("FERRY_LOG_LEVEL")
+        .ok()
+        .and_then(|value| {
+            value
+                .parse::<tracing_subscriber::filter::LevelFilter>()
+                .ok()
+        })
+        .unwrap_or(tracing_subscriber::filter::LevelFilter::INFO);
+    tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(false)
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "Starting Ferry");
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("start fnOS proxy: {err}");
+            tracing::error!(error = %err, "Ferry stopped with an error");
             ExitCode::FAILURE
         }
     }
@@ -113,6 +128,7 @@ async fn run() -> io::Result<()> {
         .open(data_dir.join(".lock"))?;
     lock.try_lock().map_err(io::Error::from)?;
 
+    tracing::debug!(app_dir = %app_dir.display(), data_dir = %data_dir.display(), "Application directories resolved");
     let store = open_rules(&data_dir);
     let mut csrf_key = [0; 32];
     getrandom::fill(&mut csrf_key).map_err(|err| io::Error::other(err.to_string()))?;
@@ -124,13 +140,16 @@ async fn run() -> io::Result<()> {
         match open_data_listener(&https_file).await {
             Ok(Some(listeners)) => {
                 let addr = listeners.tls.local_addr()?;
-                eprintln!("HTTPS proxy is listening on {addr}");
-                let status = HttpsStatus::Listening(addr, listeners.http_addr()?);
+                tracing::info!(https = %addr, http = %listeners.http_addr()?, "Proxy listeners ready");
+                let status = HttpsStatus::Listening(addr);
                 (Some((listeners, Arc::clone(store))), status)
             }
-            Ok(None) => (None, HttpsStatus::Disabled),
+            Ok(None) => {
+                tracing::info!("HTTPS not configured; management remains available");
+                (None, HttpsStatus::Disabled)
+            }
             Err(err) => {
-                eprintln!("HTTPS proxy is disabled: {err}");
+                tracing::error!(error = %err, "Unable to start HTTPS proxy; management remains available");
                 (None, HttpsStatus::Failed(err.to_string().into()))
             }
         }
@@ -175,17 +194,18 @@ async fn run() -> io::Result<()> {
         Ok(())
     });
     let _pid = PidFile::publish(&data_dir)?;
-    eprintln!("fnOS gateway is ready on app.sock");
+    tracing::info!(socket = %app_dir.join("app.sock").display(), "Management gateway ready");
     tokio::select! {
         result = &mut server => return result,
         _ = term.recv() => (),
         _ = interrupt.recv() => (),
     }
+    tracing::info!("Stopping Ferry");
     let _ = stop.send(());
     match tokio::time::timeout(Duration::from_secs(5), &mut server).await {
         Ok(result) => result,
         Err(_) => {
-            eprintln!("shutdown deadline reached; closing remaining connections");
+            tracing::warn!("Shutdown deadline reached; closing remaining connections");
             Ok(())
         }
     }
@@ -198,7 +218,7 @@ async fn shutdown(mut stopped: watch::Receiver<()>) {
 fn open_rules(dir: &Path) -> Result<Arc<Store>, Arc<str>> {
     let result = ProxyEngine::new().and_then(|engine| Store::open(dir.join("rules.json"), engine));
     result.map(Arc::new).map_err(|err| {
-        eprintln!("HTTPS proxy disabled; could not initialize proxy rules: {err}");
+        tracing::error!(error = %err, "Unable to load proxy rules; HTTPS disabled");
         err.to_string().into()
     })
 }

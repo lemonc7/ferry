@@ -1,11 +1,13 @@
 appname = ferry
-version = 0.1.0
-display_name = 飞牛反向代理
+version = 0.1.1
+display_name = Ferry
 desc = 从飞牛桌面配置域名，将 HTTPS 站点反向代理到 NAS 和局域网服务
 platform = x86
 source = thirdparty
-maintainer = ferry
-distributor = ferry
+maintainer = lemonc7
+maintainer_url = https://github.com/lemonc7/ferry
+distributor = lemonc7
+distributor_url = https://github.com/lemonc7/ferry
 os_min_version = 1.2.0401
 ctl_stop = true
 checkport = false

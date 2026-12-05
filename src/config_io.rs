@@ -74,7 +74,7 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize, limit: u64) -> io:
     temp.persist(path).map_err(|err| err.error)?;
     // 同步父目录
     if let Err(err) = File::open(parent).and_then(|dir| dir.sync_all()) {
-        eprintln!("sync configuration directory {parent:?}: {err}");
+        tracing::warn!(path = %parent.display(), error = %err, "Configuration saved but directory sync failed");
     }
     Ok(())
 }

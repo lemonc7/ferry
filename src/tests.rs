@@ -32,7 +32,8 @@ async fn administrator_is_required_on_all_mounted_routes() {
     for (method, path) in [
         ("GET", "/app/ferry/"),
         ("GET", "/app/ferry/assets/app.css"),
-        ("GET", "/app/ferry/https"),
+        ("GET", "/app/ferry/assets/icon.png"),
+        ("GET", "/app/ferry/assets/app.js"),
         ("POST", "/app/ferry/https"),
         ("POST", "/app/ferry/manage"),
     ] {
@@ -109,20 +110,44 @@ async fn management_router_has_no_data_routes_or_json_api() {
 }
 
 #[tokio::test]
-async fn dashboard_labels_management_and_https_listener_separately() {
+async fn single_page_contains_https_settings_and_four_rule_columns() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = state(dir.path());
-    state.https = HttpsStatus::Listening(
-        "0.0.0.0:443".parse().unwrap(),
-        "0.0.0.0:80".parse().unwrap(),
-    );
+    state.https = HttpsStatus::Listening("0.0.0.0:443".parse().unwrap());
+    state
+        .store
+        .as_ref()
+        .unwrap()
+        .replace(
+            vec![store::Rule {
+                name: "Media".into(),
+                host: "media.example.com".into(),
+                upstream: "http://127.0.0.1:8096".into(),
+                enabled: true,
+            }],
+            "0",
+        )
+        .await
+        .unwrap();
     let router = app(state);
     let html = dashboard(&router, "/app/ferry/").await;
-    assert!(html.contains("飞牛反向代理管理"));
-    assert!(html.contains("0.0.0.0:443"));
-    assert!(html.contains("HTTP 自动跳转入口"));
-    assert!(html.contains("0.0.0.0:80"));
-    assert!(!html.contains("$TRIM_PKGVAR/https.json"));
+    assert!(html.contains("<title>Ferry</title>"));
+    assert!(html.contains("id=\"https-form\""));
+    assert_eq!(html.matches("scope=\"col\"").count(), 4);
+    assert!(html.contains("role=\"switch\""));
+    assert!(html.contains("aria-checked=\"true\""));
+    assert!(html.contains("?edit=media.example.com"));
+    for removed in [
+        "运行中",
+        "自动跳转",
+        "app-footer",
+        "class=\"tabs\"",
+        "lemonc7",
+        "role=\"status\"",
+        "message success",
+    ] {
+        assert!(!html.contains(removed), "unexpected {removed}");
+    }
 }
 
 #[tokio::test]
@@ -131,8 +156,7 @@ async fn dashboard_crud_validates_csrf_hosts_and_stale_revisions_without_javascr
     let state = state(dir.path());
     let router = app(state.clone());
     let html = dashboard(&router, "/app/ferry/?new=1").await;
-    assert!(!html.to_ascii_lowercase().contains("<script"));
-    assert!(html.contains("HTTPS 未监听"));
+    assert!(html.contains("<dialog open"));
     let token = field(&html, "csrf");
     let revision = field(&html, "revision");
     let save = |csrf: &str, revision: &str, original: &str, host: &str| {
@@ -150,6 +174,7 @@ async fn dashboard_crud_validates_csrf_hosts_and_stale_revisions_without_javascr
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let response = submit(&router, save(token, revision, "", "+Local.Example.COM+")).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/app/ferry/");
     assert!(
         state
             .store
@@ -183,6 +208,7 @@ async fn dashboard_crud_validates_csrf_hosts_and_stale_revisions_without_javascr
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let response = submit(&router, save(token, revision, original, "new.example.com")).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/app/ferry/");
     assert!(
         state
             .store
@@ -235,10 +261,10 @@ async fn https_settings_require_csrf_and_a_readable_system_certificate() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("https.json");
     let router = app(state(dir.path()));
-    let html = dashboard(&router, "/app/ferry/https").await;
+    let html = dashboard(&router, "/app/ferry/").await;
     assert!(html.contains("飞牛系统证书"));
-    assert!(html.contains("统一反代端口"));
-    assert!(html.contains("HTTP 自动跳转始终开启"));
+    assert!(html.contains("HTTPS 端口"));
+    assert!(!html.contains("HTTP → HTTPS"));
     for removed in [
         "name=\"enabled\"",
         "name=\"listen\"",
@@ -248,8 +274,8 @@ async fn https_settings_require_csrf_and_a_readable_system_certificate() {
     ] {
         assert!(!html.contains(removed));
     }
-    let token = field(&html, "csrf");
-    let revision = field(&html, "revision");
+    let token = https_field(&html, "csrf");
+    let revision = https_field(&html, "revision");
     let post = |token: &str, certificate: &str| {
         admin_request("/app/ferry/https")
             .method("POST")
@@ -289,9 +315,9 @@ async fn stale_https_form_keeps_draft_and_requires_reloading_latest_settings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("https.json");
     let router = app(state(dir.path()));
-    let html = dashboard(&router, "/app/ferry/https").await;
-    let token = field(&html, "csrf");
-    let revision = field(&html, "revision");
+    let html = dashboard(&router, "/app/ferry/").await;
+    let token = https_field(&html, "csrf");
+    let revision = https_field(&html, "revision");
     let post = |revision: &str| {
         admin_request("/app/ferry/https")
             .method("POST")
@@ -311,25 +337,25 @@ async fn stale_https_form_keeps_draft_and_requires_reloading_latest_settings() {
     assert!(draft.contains("<fieldset disabled"));
     assert!(draft.contains("重新加载最新设置"));
     assert!(draft.contains("value=\"7443\""));
-    assert_eq!(field(&draft, "revision"), revision);
+    assert_eq!(https_field(&draft, "revision"), revision);
     assert_eq!(fs::read(&path).unwrap(), original);
     assert_eq!(
         router
             .clone()
-            .oneshot(post(field(&draft, "revision")))
+            .oneshot(post(https_field(&draft, "revision")))
             .await
             .unwrap()
             .status(),
         StatusCode::PRECONDITION_FAILED
     );
-    let latest = dashboard(&router, "/app/ferry/https").await;
+    let latest = dashboard(&router, "/app/ferry/").await;
     assert!(!latest.contains("<fieldset disabled"));
-    assert_ne!(field(&latest, "revision"), revision);
+    assert_ne!(https_field(&latest, "revision"), revision);
     // With a fresh revision, certificate validation is reached. A missing
     // system certificate must still leave the existing file untouched.
     assert_eq!(
         router
-            .oneshot(post(field(&latest, "revision")))
+            .oneshot(post(https_field(&latest, "revision")))
             .await
             .unwrap()
             .status(),
@@ -475,7 +501,7 @@ async fn invalid_rules_leave_management_accessible_without_writing_rules() {
     let html = dashboard(&router, "/app/ferry/?new=1").await;
     assert!(html.contains("无法加载代理规则"));
     assert!(html.contains("HTTPS 设置"));
-    assert!(!html.contains("新建规则"));
+    assert!(!html.contains("新建服务"));
     assert_eq!(fs::read_to_string(path).unwrap(), "invalid rules");
 }
 
@@ -514,6 +540,19 @@ async fn submit(router: &Router, body: String) -> Response {
 }
 
 fn field<'a>(html: &'a str, name: &str) -> &'a str {
+    let start = html
+        .find("id=\"rule-form\"")
+        .or_else(|| html.find("data-rule-form=\"\""))
+        .expect("missing rule form");
+    input_field(html[start..].split("</form>").next().unwrap(), name)
+}
+
+fn https_field<'a>(html: &'a str, name: &str) -> &'a str {
+    let start = html.find("id=\"https-form\"").expect("missing HTTPS form");
+    input_field(html[start..].split("</form>").next().unwrap(), name)
+}
+
+fn input_field<'a>(html: &'a str, name: &str) -> &'a str {
     let input = html
         .split('<')
         .find(|tag| {

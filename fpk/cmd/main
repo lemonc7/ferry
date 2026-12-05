@@ -14,7 +14,7 @@ fail() {
 [ -n "${TRIM_APPDEST:-}" ] && [ -d "${TRIM_PKGVAR:-}" ] || fail '缺少飞牛应用运行目录。'
 bin="$TRIM_APPDEST/bin/ferry"
 pid_file="$TRIM_PKGVAR/service.pid"
-log_file="$TRIM_PKGVAR/info.log"
+log_file="$TRIM_PKGVAR/ferry.log"
 
 # Drop root before executing application code. Keep only the capability needed
 # to bind low ports; do not change global sysctls or grant filesystem access.

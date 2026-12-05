@@ -1,7 +1,7 @@
 {
   ".url": {
     "ferry.main": {
-      "title": "飞牛反向代理",
+      "title": "Ferry",
       "icon": "images/icon_{0}.png",
       "type": "iframe",
       "protocol": "",

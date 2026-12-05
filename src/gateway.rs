@@ -103,7 +103,7 @@ impl Listener for Gateway {
                 // 接收到了连接，但是身份不可信
                 Ok(_) => (),
                 Err(err) => {
-                    eprintln!("accept gateway connection: {err}");
+                    tracing::warn!(error = %err, "Unable to accept gateway connection");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }

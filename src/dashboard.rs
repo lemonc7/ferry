@@ -25,14 +25,16 @@ use crate::{
 };
 
 const STALE: &str = "规则列表已有更新。请从下方列表重新打开规则，确认最新配置后再提交。";
-const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'";
+const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'";
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(&home(), get(show))
         .route(&manage(), post(submit))
-        .route(&format!("{APP_PREFIX}/https"), https_dashboard::routes())
+        .route(&format!("{APP_PREFIX}/https"), post(https_dashboard::save))
         .route(&stylesheet_path(), get(stylesheet))
+        .route(&format!("{APP_PREFIX}/assets/app.js"), get(script))
+        .route(&format!("{APP_PREFIX}/assets/icon.png"), get(icon))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .route_layer(middleware::from_fn(gateway::require_admin))
 }
@@ -47,6 +49,21 @@ fn manage() -> String {
 
 pub(crate) fn stylesheet_path() -> String {
     format!("{APP_PREFIX}/assets/app.css")
+}
+
+fn app_header(cx: &Cx, allow_new: bool) -> topcoat::view::BoxView<'_> {
+    view! {
+        <header class="app-header">
+            <a class="brand" href=(home())>
+                <img src=(format!("{APP_PREFIX}/assets/icon.png")) width="36" height="36" alt="">
+                <h1>"Ferry"</h1>
+            </a>
+            if allow_new {
+                <a class="button primary" href=(format!("{}?new=1", home()))>"＋ 新建服务"</a>
+            }
+        </header>
+    }
+    .boxed()
 }
 
 type CsrfMac = Hmac<Sha256>;
@@ -76,15 +93,12 @@ struct Page {
     revision: String,
     https: HttpsStatus,
     rows: Vec<Rule>,
-    count: usize,
-    enabled_count: usize,
     editor: Option<Editor>,
     remove: Option<Rule>,
-    saved: bool,
     stale: bool,
     error: String,
     rules_error: Option<std::sync::Arc<str>>,
-    https_saved: bool,
+    settings: Option<Result<https_dashboard::SettingsView, String>>,
 }
 
 struct Editor {
@@ -101,22 +115,31 @@ impl Page {
             csrf,
             revision,
             https,
-            count: rules.len(),
-            enabled_count: rules.iter().filter(|rule| rule.enabled).count(),
             rows: rules,
             editor: None,
             remove: None,
-            saved: false,
             stale: false,
             error: String::new(),
             rules_error: None,
-            https_saved: false,
+            settings: None,
         }
     }
 
+    async fn load_settings(
+        &mut self,
+        state: &AppState,
+        admin: Admin,
+        draft: Option<https_dashboard::HttpsForm>,
+        error: Option<String>,
+    ) {
+        let settings = https_dashboard::SettingsView::load(state, admin, draft, error).await;
+        if let Err(error) = &settings {
+            tracing::error!(%error, "Unable to read HTTPS settings");
+        }
+        self.settings = Some(settings);
+    }
+
     async fn render(self) -> topcoat::Result<String> {
-        // Use only static SSR. Axum still owns the HTTP response, and the browser
-        // submits ordinary HTML forms without scripts or client runtime.
         let cx = &Cx::new();
         let page = &self;
         let document = view! {
@@ -125,50 +148,39 @@ impl Page {
                 <head>
                     <meta charset="utf-8">
                     <meta name="viewport" content="width=device-width, initial-scale=1">
-                    <title>"飞牛反向代理管理"</title>
+                    <title>"Ferry"</title>
                     <link rel="stylesheet" href=(page.css.as_str())>
+                    <link rel="icon" type="image/png" href=(format!("{APP_PREFIX}/assets/icon.png"))>
+                    <script src=(format!("{APP_PREFIX}/assets/app.js")) defer=""></script>
                 </head>
                 <body>
                     <main class="dashboard">
-                        <header class="page-header">
-                            <div>
-                                <h1>"飞牛反向代理管理"</h1>
-                                <p>"此管理页仅供飞牛管理员使用；代理流量按主机名通过独立 HTTPS 入口转发。"</p>
-                                if let HttpsStatus::Listening(https, http) = &page.https {
-                                    <p>"HTTPS 统一入口：" <code>(https.to_string())</code></p>
-                                    <p>"HTTP 自动跳转入口：" <code>(http.to_string())</code></p>
-                                } else if let HttpsStatus::Failed(reason) = &page.https {
-                                    <p class="message error" role="alert">"HTTPS 未启动：" (reason.as_ref()) "。修正配置后请重启应用。"</p>
-                                } else {
-                                    <p>"HTTPS 未监听。请在 HTTPS 设置中选择飞牛已有证书。"</p>
-                                }
-                            </div>
-                            <div class="row-actions">
-                                <a class="button" href=(format!("{APP_PREFIX}/https"))>"HTTPS 设置"</a>
-                                if page.rules_error.is_none() {
-                                    <a class="button primary" href=(format!("{}?new=1", page.home))>"新建规则"</a>
-                                }
-                            </div>
-                        </header>
-                        if page.https_saved {
-                            <p class="message success" role="status">"HTTPS 设置已保存。请在飞牛应用中心重启应用以应用更改。"</p>
+                        (app_header(cx, page.rules_error.is_none()))
+                        if let Some(settings) = &page.settings {
+                            match settings {
+                                Ok(settings) => { (settings.view(cx)) }
+                                Err(error) => { <p class="message error" role="alert">"无法读取 HTTPS 设置："(error.as_str())</p> }
+                            }
+                        }
+                        if let HttpsStatus::Failed(reason) = &page.https {
+                            <p class="message error" role="alert">"HTTPS 未启动："(reason.as_ref())"。修正后重启应用。"</p>
                         }
                         if let Some(reason) = &page.rules_error {
-                            <p class="message error" role="alert">"无法加载代理规则，业务入口未启动。原文件未修改。请检查 " <code>"$TRIM_PKGVAR/rules.json"</code> " 或恢复备份后重启：" (reason.as_ref())</p>
+                            <div class="message error" role="alert">
+                                <p>"无法加载代理规则，请检查 ferry.log。"</p>
+                                <details><summary>"查看原因"</summary><p>(reason.as_ref())</p></details>
+                            </div>
                         }
-                        if !page.error.is_empty() {
+                        if !page.error.is_empty() && page.editor.is_none() && page.remove.is_none() {
                             <p class="message error" role="alert">(page.error.as_str())</p>
-                        } else if page.saved {
-                            <p class="message success" role="status">"规则已更新。"</p>
-                        }
-                        if let Some(draft) = &page.editor {
-                            (editor_view(cx, page, draft))
-                        }
-                        if let Some(row) = &page.remove {
-                            (remove_view(cx, page, row))
                         }
                         if page.rules_error.is_none() {
                             (list_view(cx, page))
+                        }
+                        if let Some(draft) = &page.editor {
+                            (editor_view(cx, page, draft))
+                        } else if let Some(row) = &page.remove {
+                            (remove_view(cx, page, row))
                         }
                     </main>
                 </body>
@@ -181,7 +193,7 @@ impl Page {
         let body = match self.render().await {
             Ok(body) => body,
             Err(err) => {
-                eprintln!("render dashboard: {err}");
+                tracing::error!(error = %err, "Unable to render dashboard");
                 return message(StatusCode::INTERNAL_SERVER_ERROR, "无法渲染管理页。");
             }
         };
@@ -189,12 +201,8 @@ impl Page {
     }
 }
 
-pub(crate) fn saved_redirect(parameter: &str) -> Response {
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Redirect::to(&format!("{}?{parameter}=1", home())),
-    )
-        .into_response()
+pub(crate) fn home_redirect() -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Redirect::to(&home())).into_response()
 }
 
 pub(crate) fn html_response(status: StatusCode, body: String) -> Response {
@@ -214,61 +222,57 @@ fn editor_view<'a>(cx: &'a Cx, page: &'a Page, draft: &'a Editor) -> topcoat::vi
     let title = if page.stale {
         "未保存的草稿"
     } else if draft.original.is_empty() {
-        "新建规则"
+        "新建服务"
     } else {
-        "编辑规则"
+        "编辑服务"
     };
     view! {
-        <section class="panel" aria-labelledby="editor-title">
-            <header class="panel-header">
+        <dialog open="" class="rule-dialog" aria-labelledby="editor-title" data-close-url=(page.home.as_str())>
+            <header class="dialog-header">
                 <h2 id="editor-title">(title)</h2>
-                <a href=(page.home.as_str())>"关闭"</a>
+                <a class="close-button" href=(page.home.as_str()) aria-label="关闭">"×"</a>
             </header>
-            <form action=(page.manage.as_str()) method="post" class="rule-form">
-                if !page.stale {
-                    (tokens(cx, page, &draft.original))
-                }
-                <fieldset disabled=(page.stale)>
-                    <div class="field-grid">
-                        <label>"规则名称"
-                            <input name="name" value=(draft.rule.name.as_str()) placeholder="媒体服务" required="">
-                        </label>
-                        <label>"HTTPS 主机名"
-                            <input class="mono" name="host" value=(draft.rule.host.as_str()) placeholder="media.example.com" maxlength="253" autocapitalize="none" spellcheck="false" required="" aria-describedby="host-hint">
-                            <small id="host-hint">(INVALID_HOST)</small>
-                        </label>
-                        <label class="wide">"上游地址"
-                            <input class="mono" type="url" name="upstream" value=(draft.rule.upstream.as_str()) placeholder="http://127.0.0.1:8096" required="" aria-describedby="upstream-hint">
-                            <small id="upstream-hint">"填写 HTTP(S) 源地址，可带端口，不要包含路径、查询参数或凭据。"</small>
-                        </label>
-                        <label class="check">
-                            <input type="checkbox" name="enabled" value="1" checked=(draft.rule.enabled)>
-                            "启用规则"
-                        </label>
-                    </div>
+            if !page.error.is_empty() {
+                <p class="message error" role="alert">(page.error.as_str())</p>
+            }
+            <form id="rule-form" data-rule-form="" action=(page.manage.as_str()) method="post">
+                if !page.stale { (tokens(cx, page, &draft.original)) }
+                <fieldset disabled=(page.stale) class="field-grid">
+                    <label>"服务名称"<input name="name" value=(draft.rule.name.as_str()) placeholder="媒体库" required="" autofocus=""></label>
+                    <label>"域名"<input class="mono" name="host" value=(draft.rule.host.as_str()) placeholder="media.example.com" maxlength="253" autocapitalize="none" spellcheck="false" required=""></label>
+                    <label class="wide">"目标地址"<input class="mono" type="url" name="upstream" value=(draft.rule.upstream.as_str()) placeholder="http://192.168.1.20:8096" required=""></label>
+                    <input type="hidden" name="enabled" value=(if draft.rule.enabled { "1" } else { "" })>
                 </fieldset>
-                if !page.stale {
+                <div class="dialog-actions">
+                    if !draft.original.is_empty() && !page.stale {
+                        <a class="button delete-button" href=(format!("{}?remove={}", page.home, draft.original))>"删除"</a>
+                    }
                     <div class="actions">
                         <a class="button" href=(page.home.as_str())>"取消"</a>
-                        <button class="button primary" type="submit" name="action" value="save">"保存规则"</button>
+                        if !page.stale {
+                            <button class="button primary" type="submit" name="action" value="save">"保存"</button>
+                        }
                     </div>
-                }
+                </div>
             </form>
-        </section>
+        </dialog>
     }.boxed()
 }
 
 fn remove_view<'a>(cx: &'a Cx, page: &'a Page, rule: &'a Rule) -> topcoat::view::BoxView<'a> {
     view! {
-        <section class="panel confirm" aria-labelledby="remove-title">
-            <h2 id="remove-title">"删除规则"</h2>
-            <p>"删除「" (rule.name.as_str()) "」后，该规则的访问入口会停止转发。"</p>
-            <form action=(page.manage.as_str()) method="post" class="actions">
+        <dialog open="" class="rule-dialog confirm-dialog" aria-labelledby="remove-title" data-close-url=(page.home.as_str())>
+            <header class="dialog-header"><h2 id="remove-title">"删除"</h2><a class="close-button" href=(page.home.as_str()) aria-label="关闭">"×"</a></header>
+            <p>"确认删除「"(rule.name.as_str())"」？"</p>
+            if !page.error.is_empty() {
+                <p class="message error" role="alert">(page.error.as_str())</p>
+            }
+            <form id="rule-form" data-rule-form="" action=(page.manage.as_str()) method="post" class="actions">
                 (tokens(cx, page, &rule.host))
                 <a class="button" href=(page.home.as_str())>"取消"</a>
-                <button class="button danger" type="submit" name="action" value="remove">"确认删除"</button>
+                <button class="button danger" type="submit" name="action" value="remove">"删除"</button>
             </form>
-        </section>
+        </dialog>
     }.boxed()
 }
 
@@ -283,80 +287,47 @@ fn tokens<'a>(cx: &'a Cx, page: &'a Page, original: &'a str) -> topcoat::view::B
 
 fn list_view<'a>(cx: &'a Cx, page: &'a Page) -> topcoat::view::BoxView<'a> {
     view! {
-        <section class="panel" aria-labelledby="rules-title">
-            <header class="panel-header">
-                <h2 id="rules-title">"代理规则"</h2>
-                <span>(format!("{} 条规则 · {} 条启用", page.count, page.enabled_count))</span>
-            </header>
+        <section class="rules-panel" aria-label="代理服务">
             if page.rows.is_empty() {
-                <div class="empty">
-                    <p>"这里还没有规则。"</p>
-                    <a href=(format!("{}?new=1", page.home))>"新建一条规则"</a>
-                </div>
+                <div class="empty"><p>"暂无服务"</p></div>
             } else {
-                <div class="table-scroll" tabindex="0" role="region" aria-labelledby="rules-title">
+                <div class="table-scroll">
                     <table class="rules-table">
-                        <thead>
-                            <tr>
-                                <th scope="col">"规则"</th>
-                                <th scope="col">"HTTPS 访问入口"</th>
-                                <th scope="col">"上游"</th>
-                                <th scope="col">"状态"</th>
-                                <th scope="col">"操作"</th>
-                            </tr>
-                        </thead>
+                        <thead><tr><th scope="col">"服务"</th><th scope="col">"域名"</th><th scope="col">"目标地址"</th><th scope="col" class="switch-cell">"开关"</th></tr></thead>
                         <tbody>
-                            for rule in &page.rows {
-                                (row_view(cx, page, rule))
-                            }
+                            for rule in &page.rows { (row_view(cx, page, rule)) }
                         </tbody>
                     </table>
                 </div>
             }
         </section>
-    }
-    .boxed()
+    }.boxed()
 }
 
 fn row_view<'a>(cx: &'a Cx, page: &'a Page, rule: &'a Rule) -> topcoat::view::BoxView<'a> {
     let url = match page.https {
-        HttpsStatus::Listening(addr, _) if rule.enabled && addr.port() == 443 => {
+        HttpsStatus::Listening(addr) if rule.enabled && addr.port() == 443 => {
             Some(format!("https://{}/", rule.host))
         }
-        HttpsStatus::Listening(addr, _) if rule.enabled => {
+        HttpsStatus::Listening(addr) if rule.enabled => {
             Some(format!("https://{}:{}/", rule.host, addr.port()))
         }
         _ => None,
     };
     view! {
         <tr>
-            <th scope="row">(rule.name.as_str())</th>
-            <td>
+            <th scope="row" class="service-cell"><a class="service-link" href=(format!("{}?edit={}", page.home, rule.host))>(rule.name.as_str())</a></th>
+            <td class="domain-cell">
                 if let Some(url) = &url {
-                    <a href=(url.as_str()) target="_blank" rel="noopener noreferrer"><code>(url.as_str())</code></a>
-                } else {
-                    <code>(rule.host.as_str())</code>
-                }
+                    <a href=(url.as_str()) target="_blank" rel="noopener noreferrer">(rule.host.as_str())</a>
+                } else { <span class="muted">(rule.host.as_str())</span> }
             </td>
-            <td><code>(rule.upstream.as_str())</code></td>
-            <td>
-                if rule.enabled {
-                    <span class="pill on">"已启用"</span>
-                } else {
-                    <span class="pill">"已停用"</span>
-                }
-            </td>
-            <td>
-                <div class="row-actions">
-                    <a href=(format!("{}?edit={}", page.home, rule.host))>"编辑"</a>
-                    <form action=(page.manage.as_str()) method="post">
-                        (tokens(cx, page, &rule.host))
-                        <button class="text-button" type="submit" name="action" value="toggle">
-                            (if rule.enabled { "停用" } else { "启用" })
-                        </button>
-                    </form>
-                    <a class="delete-link" href=(format!("{}?remove={}", page.home, rule.host))>"删除"</a>
-                </div>
+            <td class="upstream-cell"><code>(rule.upstream.as_str())</code></td>
+            <td class="switch-cell">
+                <form data-rule-form="" action=(page.manage.as_str()) method="post">
+                    (tokens(cx, page, &rule.host))
+                    <button class="switch" role="switch" type="submit" name="action" value="toggle" aria-checked=(rule.enabled.to_string()) aria-label=(format!("{}{}", if rule.enabled { "停用" } else { "启用" }, rule.name))><span></span></button>
+                </form>
             </td>
         </tr>
     }.boxed()
@@ -378,14 +349,34 @@ async fn stylesheet() -> Response {
         .into_response()
 }
 
+async fn icon() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        include_bytes!("../fpk/app/ui/images/icon_64.png").as_slice(),
+    )
+        .into_response()
+}
+
+async fn script() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        include_str!("../assets/dashboard.js"),
+    )
+        .into_response()
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct ShowQuery {
     new: String,
     edit: String,
     remove: String,
-    saved: String,
-    https_saved: String,
 }
 
 async fn show(
@@ -402,7 +393,7 @@ async fn show(
         Err(reason) => {
             let mut page = Page::new(vec![], String::new(), token, state.https.clone());
             page.rules_error = Some(reason.clone());
-            page.https_saved = query.https_saved == "1";
+            page.load_settings(&state, admin, None, None).await;
             return page.render_status(StatusCode::OK).await;
         }
     };
@@ -438,12 +429,37 @@ async fn show(
     let mut page = Page::new(rules, revision, token, state.https.clone());
     page.editor = editor;
     page.remove = remove;
-    page.saved = query.saved == "1";
-    page.https_saved = query.https_saved == "1";
     if missing {
         page.error = "这条规则已不存在，请从当前列表选择。".into();
     }
+    page.load_settings(&state, admin, None, None).await;
     page.render_status(StatusCode::OK).await
+}
+
+pub(crate) async fn https_response(
+    state: AppState,
+    admin: Admin,
+    draft: https_dashboard::HttpsForm,
+    status: StatusCode,
+    error: String,
+) -> Response {
+    let (rules, revision) = state
+        .store
+        .as_ref()
+        .map(|store| store.snapshot())
+        .unwrap_or_default();
+    let mut page = Page::new(
+        rules,
+        revision,
+        csrf_token(&state.csrf_key, admin),
+        state.https.clone(),
+    );
+    if let Err(reason) = &state.store {
+        page.rules_error = Some(reason.clone());
+    }
+    page.load_settings(&state, admin, Some(draft), Some(error))
+        .await;
+    page.render_status(status).await
 }
 
 #[derive(Default, Deserialize)]
@@ -539,7 +555,8 @@ async fn submit(
         match replacement(&form, rules) {
             Ok(rules) => match store.replace(rules, &form.revision).await {
                 Ok(()) => {
-                    return saved_redirect("saved");
+                    tracing::info!(admin = admin.0, action = %form.action, host = %if form.host.is_empty() { &form.original } else { &form.host }, "Proxy rules updated");
+                    return home_redirect();
                 }
                 Err(err) => err,
             },
@@ -570,7 +587,7 @@ async fn submit(
             StatusCode::UNPROCESSABLE_ENTITY
         }
         SaveError::Io(err) => {
-            eprintln!("save dashboard rules: {err}");
+            tracing::error!(error = %err, "Unable to save proxy rules");
             page.error = "规则未能保存。请查看应用日志。".into();
             StatusCode::INTERNAL_SERVER_ERROR
         }
@@ -579,6 +596,7 @@ async fn submit(
         page.error.push(' ');
         page.error.push_str(STALE);
     }
+    page.load_settings(&state, admin, None, None).await;
     page.render_status(status).await
 }
 
@@ -665,7 +683,7 @@ mod tests {
         // Topcoat escapes quotes in quoted attributes, where angle brackets
         // are inert. The only script-looking bytes must remain inside value.
         assert!(html.contains("value=\"&quot;><script>alert(1)</script>\""));
-        assert_eq!(html.matches("<script").count(), 1);
+        assert_eq!(html.matches("<script").count(), 2);
         assert!(!html.contains("hx-"));
         assert!(html.contains("<fieldset disabled"));
         assert!(!html.contains("name=\"action\" value=\"save\""));

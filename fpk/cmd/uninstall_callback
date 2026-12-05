@@ -1,5 +1,4 @@
-#!/bin/bash
+#!/bin/sh
 
-### This script is called after the user uninstalls the application.
-
+# Data cleanup runs in uninstall_init, while cmd/main is still available.
 exit 0
