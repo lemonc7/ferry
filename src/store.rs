@@ -1,12 +1,11 @@
 use crate::{
+    config_io::{read_regular, write_json},
     proxy::{ProxyEngine, ProxyRoute},
-    read_regular,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
 };
@@ -24,8 +23,7 @@ pub(crate) struct Rule {
     pub enabled: bool,
 }
 
-/// Normalize a bare, exact DNS hostname. Callers extract the host from any
-/// authority first; ports and a trailing root dot are not part of a rule key.
+// 检查并规范化业务域名
 pub(crate) fn canonical_host(value: &str) -> Option<String> {
     if value.len() > 253
         || !value.contains('.')
@@ -42,8 +40,6 @@ pub(crate) fn canonical_host(value: &str) -> Option<String> {
         return None;
     }
 
-    // Do not publish names that browsers interpret as an IPv4 address,
-    // including shortened forms and hex/octal components.
     let host = value.to_ascii_lowercase();
     if host.split('.').all(|label| {
         label.bytes().all(|b| b.is_ascii_digit())
@@ -78,7 +74,9 @@ pub(crate) struct Store {
 
 impl Store {
     pub(crate) fn open(file: PathBuf, engine: ProxyEngine) -> io::Result<Self> {
+        // 从文件读取规则
         let rules = read_rules(&file)?;
+        // 生成路由
         let routes = engine.compile(&rules).map_err(invalid_data)?;
         Ok(Self {
             file,
@@ -92,11 +90,13 @@ impl Store {
         })
     }
 
+    // 给管理页取得规则和版本
     pub(crate) fn snapshot(&self) -> (Vec<Rule>, String) {
         let state = self.current.read().expect("snapshot lock poisoned");
         (state.rules.clone(), state.revision.to_string())
     }
 
+    // 给代理模块查询路由
     pub(crate) fn route(&self, canonical_host: &str) -> Option<Arc<ProxyRoute>> {
         self.current
             .read()
@@ -106,6 +106,7 @@ impl Store {
             .cloned()
     }
 
+    // 异步保存规则
     pub(crate) async fn replace(
         self: &Arc<Self>,
         rules: Vec<Rule>,
@@ -113,8 +114,6 @@ impl Store {
     ) -> Result<(), SaveError> {
         let store = Arc::clone(self);
         let revision = revision.to_owned();
-        // The blocking task owns the complete commit. A disconnected HTTP client
-        // cannot cancel it between writing the file and publishing the snapshot.
         tokio::task::spawn_blocking(move || store.commit(rules, &revision))
             .await
             .map_err(|err| SaveError::Io(io::Error::other(err)))?
@@ -134,7 +133,7 @@ impl Store {
             .checked_add(1)
             .ok_or_else(|| SaveError::Io(io::Error::other("revision exhausted")))?;
         let routes = self.engine.compile(&rules).map_err(SaveError::Invalid)?;
-        write_rules(&self.file, &rules).map_err(SaveError::Io)?;
+        write_json(&self.file, &rules, MAX_RULE_FILE).map_err(SaveError::Io)?;
         *self.current.write().expect("snapshot lock poisoned") = Snapshot {
             rules,
             routes,
@@ -157,31 +156,10 @@ fn read_rules(file: &Path) -> io::Result<Vec<Rule>> {
     serde_json::from_slice(&bytes).map_err(|err| invalid_data(err.to_string()))
 }
 
-fn write_rules(file: &Path, rules: &[Rule]) -> io::Result<()> {
-    let mut data = serde_json::to_vec_pretty(rules)?;
-    data.push(b'\n');
-    if data.len() as u64 > MAX_RULE_FILE {
-        return Err(invalid_data("rules.json exceeds 256 KiB".into()));
-    }
-    let dir = file
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    temp.write_all(&data)?;
-    temp.as_file().sync_all()?;
-    temp.persist(file).map_err(|err| err.error)?;
-    // Rename has already committed. If directory sync fails, report the durability
-    // issue without publishing a snapshot that contradicts the new file.
-    if let Err(err) = fs::File::open(dir).and_then(|dir| dir.sync_all()) {
-        eprintln!("sync rule directory after commit: {err}");
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn rule(host: &str) -> Rule {
         Rule {

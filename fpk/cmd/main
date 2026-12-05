@@ -16,6 +16,18 @@ bin="$TRIM_APPDEST/bin/ferry"
 pid_file="$TRIM_PKGVAR/service.pid"
 log_file="$TRIM_PKGVAR/info.log"
 
+# Drop root before executing application code. Keep only the capability needed
+# to bind low ports; do not change global sysctls or grant filesystem access.
+if [ "$(id -u)" = '0' ]; then
+    [ -n "${TRIM_USERNAME:-}" ] && [ -n "${TRIM_GROUPNAME:-}" ] || fail '缺少飞牛应用用户或用户组。'
+    package_uid=$(id -u "$TRIM_USERNAME") || fail '找不到飞牛应用用户。'
+    [ "$package_uid" != '0' ] || fail '应用服务不能以 root 用户运行。'
+    command -v setpriv >/dev/null 2>&1 || fail '找不到 setpriv，无法以应用用户绑定 80/443 端口。'
+    exec setpriv --reuid="$TRIM_USERNAME" --regid="$TRIM_GROUPNAME" --init-groups \
+        --bounding-set=-all,+net_bind_service --inh-caps=-all,+net_bind_service \
+        --ambient-caps=-all,+net_bind_service --no-new-privs "$0" "$@"
+fi
+
 command -v start-stop-daemon >/dev/null 2>&1 || fail '找不到 start-stop-daemon。'
 
 running() {

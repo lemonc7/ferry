@@ -38,7 +38,7 @@ body { margin: 0; background: var(--canvas); color: var(--text); }
 a, .text-button { color: var(--link); text-underline-offset: .18em; }
 a:hover, .text-button:hover { text-decoration-thickness: 2px; }
 :focus-visible { outline: 2px solid var(--link); outline-offset: 3px; }
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 h1, h2, p { margin: 0; }
 h1 { font-size: clamp(1.5rem, 4vw, 2rem); }
 h2 { font-size: 1.125rem; }
@@ -61,7 +61,7 @@ fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .field-grid label:not(.check) { display: grid; align-content: start; gap: .3rem; font-weight: 600; }
 .field-grid small { font-weight: 400; }
 .wide { grid-column: 1 / -1; }
-input:not([type="checkbox"]):not([type="hidden"]) {
+select, input:not([type="checkbox"]):not([type="hidden"]) {
   width: 100%; padding: .55rem .65rem; border: 1px solid var(--border);
   border-radius: .4rem; color: var(--text); background: var(--canvas);
 }

@@ -136,32 +136,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
-name = "ferry"
-version = "0.4.0"
-dependencies = [
- "axum",
- "axum-reverse-proxy",
- "futures-util",
- "getrandom 0.3.4",
- "hex",
- "hmac",
- "http-body",
- "http-body-util",
- "hyper-rustls",
- "hyper-util",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite 0.29.0",
- "topcoat",
- "tower",
-]
-
-[[package]]
 name = "cc"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -305,6 +279,32 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "ferry"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "axum-reverse-proxy",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hex",
+ "hmac",
+ "http-body",
+ "http-body-util",
+ "hyper-rustls",
+ "hyper-util",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.29.0",
+ "topcoat",
+ "tower",
+]
 
 [[package]]
 name = "find-msvc-tools"

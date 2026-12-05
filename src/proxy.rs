@@ -27,64 +27,81 @@ use crate::{
     tls::DataConnection,
 };
 
+// TCP连接上游
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+// 等上游WebSocket握手
 const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+// 等上游响应头
 const RESPONSE_HEADERS_TIMEOUT: Duration = Duration::from_secs(120);
+// 根据已校验的信息重新填写
 const FORWARDED_SCHEME: HeaderName = HeaderName::from_static("x-forwarded-proto");
 const FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 const FORWARDED_IP: HeaderName = HeaderName::from_static("x-forwarded-for");
 
+// 在TCP连接器外部包一层，支持HTTP和HTTPS
 type Connector = HttpsConnector<HttpConnector>;
 
 pub(crate) struct ProxyEngine {
-    client: Client<Connector, Body>,
+    client: Client<Connector, Body>, // 多条规则共用的上游客户端，带连接池
 }
 
+// 一条编译好的转发规则
 pub(crate) type ProxyRoute = ReverseProxy<Connector>;
 
 impl ProxyEngine {
+    // 创建客户端和连接池
     pub(crate) fn new() -> io::Result<Self> {
         let mut tcp = HttpConnector::new();
+        // 不在这层限死为HTTP
         tcp.enforce_http(false);
+        // 建TCP连接，最多等3s
         tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        // 开TCP_NODELAY，减少小包等待
         tcp.set_nodelay(true);
+
         let connector = HttpsConnectorBuilder::new()
-            .with_native_roots()?
-            .https_or_http()
-            .enable_http1()
+            .with_native_roots()? // 用系统信任的根证书验证HTTPS上游
+            .https_or_http() // 允许连HTTP和HTTPS
+            .enable_http1() // 使用HTTP/1
             .wrap_connector(tcp);
+
         Ok(Self {
-            client: Client::builder(TokioExecutor::new())
-                .pool_timer(TokioTimer::new())
-                .pool_idle_timeout(Duration::from_secs(60))
-                .pool_max_idle_per_host(8)
-                .retry_canceled_requests(false)
+            client: Client::builder(TokioExecutor::new()) // 将后台任务交给tokio
+                .pool_timer(TokioTimer::new()) // 连接池用tokio计时
+                .pool_idle_timeout(Duration::from_secs(60)) // 空闲连接保留最多60s
+                .pool_max_idle_per_host(8) // 每个上游最多留8条空闲连接
+                .retry_canceled_requests(false) // 关闭客户端自动重试行为
                 .build(connector),
         })
     }
 
+    // 将配置规则变成[域名 -> 代理对象]
     pub(crate) fn compile(
         &self,
         rules: &[Rule],
     ) -> Result<HashMap<String, Arc<ProxyRoute>>, String> {
-        // The TLS listener supplies the peer address; preserve the forwarding
-        // headers we set ourselves after discarding requester-supplied values.
         let policy = ProxyPolicy::new()
-            .with_host_behaviour(HostBehaviour::Preserve)
-            .with_x_forwarded_for(XForwardedFor::Preserve)
+            .with_host_behaviour(HostBehaviour::Preserve) // 上游收到业务域名, 而不是内网ip
+            .with_x_forwarded_for(XForwardedFor::Preserve) // 保留应用设置的客户端ip
             .with_websocket_connect_timeout(WEBSOCKET_HANDSHAKE_TIMEOUT)
             .with_upstream_timeout(RESPONSE_HEADERS_TIMEOUT)
-            .with_via("fnos-web-proxy");
+            .with_via("fnos-web-proxy"); // 标识请求经过这个代理
+        // 用于请求查找的路由表
         let mut routes = HashMap::new();
+        // 所有已检查的域名，包括停用规则
         let mut seen = HashSet::new();
+
         for rule in rules {
             let host = canonical_host(&rule.host).ok_or(INVALID_HOST)?;
+
             if !seen.insert(host.clone()) {
                 return Err(format!("主机名已存在：{host}"));
             }
+
             if host != rule.host {
                 return Err(format!("保存的主机名必须使用小写：{host}"));
             }
+
             if rule.name.trim().is_empty()
                 || rule.name.len() > 240
                 || rule.name.chars().any(char::is_control)
@@ -93,11 +110,14 @@ impl ProxyEngine {
                     "规则「{host}」的名称不能为空、包含控制字符或超过 240 字节。"
                 ));
             }
+
             validate_upstream(&rule.upstream).map_err(|err| format!("规则「{host}」：{err}"))?;
+
             if rule.enabled {
                 let proxy =
                     ReverseProxy::new_with_client("", rule.upstream.as_str(), self.client.clone())
                         .with_policy(policy.clone());
+                // 只有启用的规则进入实际路由表
                 routes.insert(host, Arc::new(proxy));
             }
         }
@@ -105,24 +125,28 @@ impl ProxyEngine {
     }
 }
 
+// 限制上游地址格式
 fn validate_upstream(raw: &str) -> Result<(), &'static str> {
     const ORIGIN: &str =
         "upstream must be an HTTP(S) origin without credentials, path, query or fragment";
     let uri: Uri = raw.parse().map_err(|_| ORIGIN)?;
     let authority = uri.authority().ok_or(ORIGIN)?;
-    if !matches!(uri.scheme_str(), Some("http" | "https"))
-        || uri.path() != "/"
-        || uri.query().is_some()
+
+    if !matches!(uri.scheme_str(), Some("http" | "https")) // 只接收HTTP和HTTPS
+        || uri.path() != "/" // 不收/web等路径
+        || uri.query().is_some() // 不收?a=1这种查询参数
         || raw.contains('#')
         || authority.as_str().contains('@')
     {
         return Err(ORIGIN);
     }
 
+    // 取主机部分
     let host = authority.host();
     let valid_host = if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
         ip.parse::<Ipv6Addr>().is_ok()
     } else {
+        // 允许DNS名末尾有一个点
         let name = host.strip_suffix('.').unwrap_or(host);
         !name.is_empty()
             && name.len() <= 253
@@ -136,14 +160,17 @@ fn validate_upstream(raw: &str) -> Result<(), &'static str> {
                         .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
             })
     };
+
     if !valid_host {
         return Err("invalid upstream hostname");
     }
+
     if authority.as_str() != host {
         let port = authority
             .as_str()
             .strip_prefix(host)
             .and_then(|rest| rest.strip_prefix(':'));
+
         if !port.is_some_and(|port| {
             port.bytes().all(|b| b.is_ascii_digit())
                 && port.parse::<u16>().is_ok_and(|port| port > 0)
@@ -151,11 +178,10 @@ fn validate_upstream(raw: &str) -> Result<(), &'static str> {
             return Err("invalid upstream port");
         }
     }
+
     Ok(())
 }
 
-/// Only mounted on the public TLS listener. Authentication belongs to the
-/// upstream application; the management router is not reachable here.
 pub(crate) async fn handle(
     State(store): State<Arc<Store>>,
     ConnectInfo(connection): ConnectInfo<DataConnection>,
@@ -169,6 +195,7 @@ async fn dispatch(
     connection: &DataConnection,
     lookup: impl FnOnce(&str) -> Option<Arc<ProxyRoute>>,
 ) -> Response {
+    // 拒绝CONNECT方法
     if req.method() == Method::CONNECT {
         return (StatusCode::METHOD_NOT_ALLOWED, "CONNECT is not supported").into_response();
     }
@@ -178,12 +205,22 @@ async fn dispatch(
     let Some((host, authority)) = request_host(req.headers()) else {
         return (StatusCode::BAD_REQUEST, "missing or invalid Host").into_response();
     };
-    if !host.eq_ignore_ascii_case(&connection.server_name) {
+
+    // 检查HTTP host和TLS握手域名是否一致
+    if !connection
+        .server_name
+        .as_ref()
+        .is_some_and(|name| host.eq_ignore_ascii_case(name))
+    {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     }
+
+    // 查找启用的规则
     let Some(route) = lookup(&host) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+
+    // 检查websocket
     let Ok(websocket) = websocket_request(&req) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -192,22 +229,24 @@ async fn dispatch(
             .into_response();
     };
 
-    // Host routing has already happened. Proxy the original path/query;
-    // there is no app prefix to remove, and no need to decode or re-encode.
+    // 清理请求
     sanitize_request(req.headers_mut(), websocket, authority, connection);
     let req = if websocket {
         req
     } else {
         req.map(without_trailers)
     };
+    // 执行转发
     let response = match route.proxy_request(req).await {
         Ok(response) => response,
         Err(never) => match never {},
     };
+
     sanitize_response(response)
 }
 
-fn request_host(headers: &HeaderMap) -> Option<(String, HeaderValue)> {
+// 提取路由域名和转发用host
+pub(crate) fn request_host(headers: &HeaderMap) -> Option<(String, HeaderValue)> {
     let raw = singleton(headers, "host")?.to_str().ok()?;
     let (host, port) = match raw.split_once(':') {
         Some((host, digits)) if digits.bytes().all(|b| b.is_ascii_digit()) => {
@@ -228,7 +267,7 @@ fn request_host(headers: &HeaderMap) -> Option<(String, HeaderValue)> {
     Some((host, authority))
 }
 
-fn is_origin_target(uri: &Uri) -> bool {
+pub(crate) fn is_origin_target(uri: &Uri) -> bool {
     uri.scheme().is_none()
         && uri.authority().is_none()
         && uri.path_and_query().is_some_and(|target| {
@@ -278,7 +317,6 @@ fn websocket_request(req: &Request) -> Result<bool, ()> {
     Ok(true)
 }
 
-// RFC 6455: the key is base64 of exactly 16 bytes (22 characters and "==").
 fn websocket_key(bytes: &[u8]) -> bool {
     bytes.len() == 24
         && bytes[22..] == *b"=="
@@ -305,8 +343,7 @@ fn sanitize_request(
     for name in remove {
         headers.remove(name);
     }
-    // Consume Connection nominations before injecting our own HTTPS signal, so
-    // a client cannot suppress it by nominating x-forwarded-proto as hop-by-hop.
+
     let nominated: Vec<_> = tokens(headers, "connection")
         .filter_map(|value| HeaderName::from_bytes(value.as_bytes()).ok())
         .collect();
@@ -348,7 +385,6 @@ fn sanitize_response(mut response: Response) -> Response {
     ] {
         headers.remove(name);
     }
-    // The proxy crate has already validated and attached the WebSocket tunnel.
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         response
     } else {
@@ -356,8 +392,6 @@ fn sanitize_response(mut response: Response) -> Response {
     }
 }
 
-// Axum's data stream would also discard trailers, but loses the original size
-// hint. Preserve it so Hyper can still frame fixed-size bodies correctly.
 struct DataOnly(Body);
 
 fn without_trailers(body: Body) -> Body {
@@ -395,5 +429,359 @@ impl HttpBody for DataOnly {
 }
 
 #[cfg(test)]
-#[path = "proxy_tests.rs"]
-mod tests;
+mod tests {
+    use super::*;
+    use axum::{Router, extract::ws::WebSocketUpgrade, routing::get};
+    use futures_util::{SinkExt, StreamExt, stream};
+    use http_body_util::BodyExt;
+    use std::{convert::Infallible, net::SocketAddr};
+    use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
+
+    const LIMIT: Duration = Duration::from_secs(5);
+    const HOST: &str = "jellyfin.example.test";
+
+    struct Server(SocketAddr, JoinHandle<()>);
+
+    impl Server {
+        async fn start(router: Router) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            Self(
+                listener.local_addr().unwrap(),
+                tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+            )
+        }
+
+        fn origin(&self) -> String {
+            format!("http://{}", self.0)
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.1.abort();
+        }
+    }
+
+    fn connection(name: &str) -> DataConnection {
+        DataConnection {
+            peer: "192.0.2.10:41234".parse().unwrap(),
+            server_name: Some(name.into()),
+        }
+    }
+
+    fn rule(host: &str, upstream: &str) -> Rule {
+        Rule {
+            name: host.into(),
+            host: host.into(),
+            upstream: upstream.into(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn validates_http_origins() {
+        for origin in [
+            "http://localhost",
+            "https://example.test.:443/",
+            "http://[::1]:1234",
+            "http://127.0.0.1:9/",
+        ] {
+            assert!(validate_upstream(origin).is_ok(), "rejected {origin}");
+        }
+        for origin in [
+            "file:///tmp/foo",
+            "//localhost",
+            "http://user:password@localhost",
+            "http://localhost/path",
+            "http://localhost/?",
+            "http://localhost/#",
+            "http://localhost:",
+            "http://localhost:0",
+            "http://localhost:65536",
+            "http://a..b",
+            "http://-a",
+            "http://[fe80::1%25eth0]",
+        ] {
+            assert!(validate_upstream(origin).is_err(), "accepted {origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_invalid_targets_and_unmatched_or_disabled_hosts() {
+        for target in [
+            "*",
+            "example.test:443",
+            "https://example.test/",
+            "//evil.example/",
+        ] {
+            let req = axum::http::Request::builder()
+                .uri(target)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                dispatch(req, &connection(HOST), |_| panic!("routed {target}"))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let connect = axum::http::Request::builder()
+            .method(Method::CONNECT)
+            .uri("example.test:443")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            dispatch(connect, &connection(HOST), |_| panic!("routed CONNECT"))
+                .await
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+
+        let mut disabled = rule("off.example.test", "http://localhost");
+        disabled.enabled = false;
+        let routes = ProxyEngine::new()
+            .unwrap()
+            .compile(&[rule(HOST, "http://localhost"), disabled])
+            .unwrap();
+        for (sni, hosts, status) in [
+            (HOST, vec![], StatusCode::BAD_REQUEST),
+            (HOST, vec![HOST, HOST], StatusCode::BAD_REQUEST),
+            (
+                HOST,
+                vec!["user@jellyfin.example.test"],
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                HOST,
+                vec!["jellyfin.example.test:0"],
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "other.example.test",
+                vec![HOST],
+                StatusCode::MISDIRECTED_REQUEST,
+            ),
+            (
+                "off.example.test",
+                vec!["off.example.test"],
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "missing.example.test",
+                vec!["missing.example.test"],
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let mut builder = axum::http::Request::builder();
+            for host in hosts {
+                builder = builder.header(header::HOST, host);
+            }
+            let req = builder.body(Body::empty()).unwrap();
+            assert_eq!(
+                dispatch(req, &connection(sni), |host| routes.get(host).cloned())
+                    .await
+                    .status(),
+                status
+            );
+        }
+        let req = axum::http::Request::builder()
+            .header(header::HOST, HOST)
+            .header(header::UPGRADE, "h2c")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            dispatch(req, &connection(HOST), |host| routes.get(host).cloned())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn forwards_original_url_and_upstream_session_but_replaces_identity_headers() {
+        async fn echo(req: Request) -> Response {
+            assert_eq!(req.method(), Method::PATCH);
+            for (key, value) in [
+                ("host", HOST),
+                ("x-forwarded-host", HOST),
+                ("x-forwarded-proto", "https"),
+                ("x-forwarded-for", "192.0.2.10"),
+                ("cookie", "jellyfin=1"),
+                ("authorization", "MediaBrowser Token=example"),
+            ] {
+                assert_eq!(req.headers().get_all(key).iter().count(), 1);
+                assert_eq!(req.headers()[key], value);
+            }
+            for key in [
+                "x-trim-userid",
+                "x-forwarded-arbitrary",
+                "x-real-ip",
+                "forwarded",
+                "x-hop",
+                "trailer",
+            ] {
+                assert!(!req.headers().contains_key(key), "leaked {key}");
+            }
+            let path = req.uri().path_and_query().unwrap().to_string();
+            let body = req.into_body().collect().await.unwrap();
+            assert!(body.trailers().is_none());
+            assert_eq!(body.to_bytes(), "payload");
+            (
+                [
+                    (header::SET_COOKIE, "jellyfin=2; Path=/"),
+                    (header::ALT_SVC, "h3=\":443\""),
+                ],
+                path,
+            )
+                .into_response()
+        }
+        let upstream = Server::start(Router::new().fallback(echo)).await;
+        let routes = ProxyEngine::new()
+            .unwrap()
+            .compile(&[rule(HOST, &upstream.origin())])
+            .unwrap();
+        let target = "/web/a%20b/item%2F1?q=%2f+%5C&x=&x=b";
+        let req = axum::http::Request::builder()
+            .method(Method::PATCH)
+            .uri(target)
+            .header(header::HOST, "Jellyfin.Example.Test:443")
+            .header(header::COOKIE, "jellyfin=1")
+            .header(header::AUTHORIZATION, "MediaBrowser Token=example")
+            .header("x-trim-userid", "1000")
+            .header("x-forwarded-for", "192.0.2.1")
+            .header("x-forwarded-host", "wrong.example")
+            .header("x-forwarded-proto", "http")
+            .header("x-forwarded-arbitrary", "fake")
+            .header("x-real-ip", "192.0.2.1")
+            .header("forwarded", "for=192.0.2.1")
+            .header("x-hop", "discard")
+            .header(header::CONNECTION, "host, x-forwarded-proto, x-hop")
+            .header(header::TRAILER, "x-trim-userid")
+            .body(Body::from("payload"))
+            .unwrap();
+        let response = timeout(
+            LIMIT,
+            dispatch(req, &connection(HOST), |host| routes.get(host).cloned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::SET_COOKIE], "jellyfin=2; Path=/");
+        assert!(!response.headers().contains_key(header::ALT_SVC));
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            target
+        );
+    }
+
+    #[tokio::test]
+    async fn discards_trailer_frames_and_streams_upstream_sse() {
+        use http_body_util::StreamBody;
+        let upstream = Server::start(Router::new().route(
+            "/events",
+            get(|| async {
+                let first = stream::once(async {
+                    Ok::<_, Infallible>(Bytes::from_static(b"data: first\n\n"))
+                });
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(first.chain(stream::pending())),
+                )
+            }),
+        ))
+        .await;
+        let routes = ProxyEngine::new()
+            .unwrap()
+            .compile(&[rule(HOST, &upstream.origin())])
+            .unwrap();
+        let req = axum::http::Request::builder()
+            .uri("/events")
+            .header(header::HOST, HOST)
+            .body(Body::empty())
+            .unwrap();
+        let response = timeout(
+            LIMIT,
+            dispatch(req, &connection(HOST), |host| routes.get(host).cloned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        let first = timeout(LIMIT, response.into_body().frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.into_data().unwrap(), "data: first\n\n");
+
+        let frames: Vec<Result<_, Infallible>> = vec![
+            Ok(Frame::data(Bytes::from_static(b"payload"))),
+            Ok(Frame::trailers(HeaderMap::new())),
+        ];
+        let body = Body::new(StreamBody::new(stream::iter(frames)));
+        let collected = sanitize_response(Response::new(body))
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
+        assert!(collected.trailers().is_none());
+        assert_eq!(collected.to_bytes(), "payload");
+    }
+
+    #[tokio::test]
+    async fn websocket_passes_session_and_subprotocol() {
+        use tokio_tungstenite::{
+            connect_async,
+            tungstenite::{Message, client::IntoClientRequest},
+        };
+        let upstream = Server::start(Router::new().route(
+            "/socket",
+            get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                assert_eq!(headers[header::COOKIE], "jellyfin=1");
+                ws.protocols(["echo"]).on_upgrade(|mut socket| async move {
+                    if let Some(Ok(message)) = socket.recv().await {
+                        socket.send(message).await.unwrap();
+                    }
+                })
+            }),
+        ))
+        .await;
+        let routes = Arc::new(
+            ProxyEngine::new()
+                .unwrap()
+                .compile(&[rule(HOST, &upstream.origin())])
+                .unwrap(),
+        );
+        let proxy =
+            Server::start(
+                Router::new().fallback(move |req: Request| {
+                    let routes = routes.clone();
+                    async move {
+                        dispatch(req, &connection(HOST), |host| routes.get(host).cloned()).await
+                    }
+                }),
+            )
+            .await;
+        let mut req = format!("ws://{}/socket", proxy.0)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static(HOST));
+        req.headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_static("jellyfin=1"));
+        req.headers_mut()
+            .insert("sec-websocket-protocol", HeaderValue::from_static("echo"));
+        let (mut socket, response) = timeout(LIMIT, connect_async(req)).await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(response.headers()["sec-websocket-protocol"], "echo");
+        socket.send(Message::text("hello")).await.unwrap();
+        let message = timeout(LIMIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(message, Message::text("hello"));
+    }
+}

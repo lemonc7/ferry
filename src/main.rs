@@ -1,19 +1,25 @@
-#![forbid(unsafe_code)]
-
+mod config_io;
 mod dashboard;
+mod fnos_certs;
 mod gateway;
+mod http_redirect;
 mod https_config;
+mod https_dashboard;
 mod proxy;
 mod store;
 mod tls;
 
-use axum::{Router, serve::Listener};
+use axum::{
+    Router,
+    extract::{ConnectInfo, Request, State},
+    serve::Listener,
+};
 use gateway::Gateway;
 use proxy::ProxyEngine;
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     net::SocketAddr,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -22,30 +28,67 @@ use std::{
     time::Duration,
 };
 use store::Store;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+    sync::watch,
+};
 
 pub(crate) const APP_PREFIX: &str = "/app/ferry";
 
 #[derive(Clone)]
 pub(crate) struct AppState {
-    pub(crate) store: Arc<Store>,
+    pub(crate) store: Result<Arc<Store>, Arc<str>>,
     pub(crate) csrf_key: [u8; 32],
     pub(crate) https: HttpsStatus,
+    pub(crate) https_settings: Arc<https_config::HttpsSettings>,
 }
 
 #[derive(Clone)]
 pub(crate) enum HttpsStatus {
     Disabled,
-    Listening(SocketAddr),
+    Listening(SocketAddr, SocketAddr),
     Failed(Arc<str>),
+}
+
+#[derive(Clone)]
+struct DataState {
+    store: Arc<Store>,
+    port: u16,
+}
+
+struct DataListeners {
+    tls: tls::DataListener,
+    http: Option<TcpListener>,
+    port: u16,
 }
 
 fn app(state: AppState) -> Router {
     dashboard::routes().with_state(state)
 }
 
-fn proxy_app(store: Arc<Store>) -> Router {
-    Router::new().fallback(proxy::handle).with_state(store)
+fn proxy_app(state: DataState) -> Router {
+    Router::new().fallback(data_request).with_state(state)
+}
+
+async fn data_request(
+    State(state): State<DataState>,
+    ConnectInfo(connection): ConnectInfo<tls::DataConnection>,
+    req: Request,
+) -> axum::response::Response {
+    if connection.server_name.is_some() {
+        proxy::handle(State(state.store), ConnectInfo(connection), req).await
+    } else {
+        http_redirect::respond(req, &state.store, state.port)
+    }
+}
+
+fn redirect_app(state: DataState) -> Router {
+    Router::new()
+        .fallback(|State(state): State<DataState>, req: Request| async move {
+            http_redirect::respond(req, &state.store, state.port)
+        })
+        .with_state(state)
 }
 
 #[tokio::main]
@@ -70,52 +113,64 @@ async fn run() -> io::Result<()> {
         .open(data_dir.join(".lock"))?;
     lock.try_lock().map_err(io::Error::from)?;
 
-    let engine = ProxyEngine::new()?;
-    let rules = data_dir.join("rules.json");
-    let store = Arc::new(
-        Store::open(rules, engine)
-            .map_err(|err| io::Error::new(err.kind(), format!("load rules.json: {err}")))?,
-    );
+    let store = open_rules(&data_dir);
     let mut csrf_key = [0; 32];
     getrandom::fill(&mut csrf_key).map_err(|err| io::Error::other(err.to_string()))?;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let gateway = Gateway::bind(app_dir.join("app.sock"))?;
-    let (data, https) = match open_data_listener(&data_dir).await {
-        Ok(Some((listener, addr))) => {
-            eprintln!("HTTPS proxy is listening on {addr}");
-            (Some(listener), HttpsStatus::Listening(addr))
+    let https_file = data_dir.join("https.json");
+    let (data, https) = if let Ok(store) = &store {
+        match open_data_listener(&https_file).await {
+            Ok(Some(listeners)) => {
+                let addr = listeners.tls.local_addr()?;
+                eprintln!("HTTPS proxy is listening on {addr}");
+                let status = HttpsStatus::Listening(addr, listeners.http_addr()?);
+                (Some((listeners, Arc::clone(store))), status)
+            }
+            Ok(None) => (None, HttpsStatus::Disabled),
+            Err(err) => {
+                eprintln!("HTTPS proxy is disabled: {err}");
+                (None, HttpsStatus::Failed(err.to_string().into()))
+            }
         }
-        Ok(None) => (None, HttpsStatus::Disabled),
-        Err(err) => {
-            eprintln!("HTTPS proxy is disabled: {err}");
-            (None, HttpsStatus::Failed(err.to_string().into()))
-        }
+    } else {
+        (None, HttpsStatus::Disabled)
     };
     let management = app(AppState {
-        store: Arc::clone(&store),
+        store,
         csrf_key,
         https,
+        https_settings: Arc::new(https_config::HttpsSettings::new(https_file)),
     });
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let (stop_data, stopped_data) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = watch::channel(());
+    let stopped_data = stopped.clone();
     let data_server = async move {
-        let Some(listener) = data else {
+        let Some((listeners, store)) = data else {
             return Ok(());
         };
-        axum::serve(
-            listener,
-            proxy_app(store).into_make_service_with_connect_info::<tls::DataConnection>(),
+        let state = DataState {
+            store,
+            port: listeners.port,
+        };
+        let https = axum::serve(
+            listeners.tls,
+            proxy_app(state.clone()).into_make_service_with_connect_info::<tls::DataConnection>(),
         )
-        .with_graceful_shutdown(async move {
-            let _ = stopped_data.await;
-        })
-        .await
+        .with_graceful_shutdown(shutdown(stopped_data.clone()));
+        let http = async move {
+            if let Some(listener) = listeners.http {
+                axum::serve(listener, redirect_app(state))
+                    .with_graceful_shutdown(shutdown(stopped_data))
+                    .await?;
+            }
+            Ok(())
+        };
+        tokio::try_join!(https.into_future(), http)?;
+        Ok(())
     };
     let mut server = std::pin::pin!(async move {
-        let management = axum::serve(gateway, management).with_graceful_shutdown(async move {
-            let _ = stopped.await;
-        });
+        let management = axum::serve(gateway, management).with_graceful_shutdown(shutdown(stopped));
         tokio::try_join!(management.into_future(), data_server)?;
         Ok(())
     });
@@ -127,7 +182,6 @@ async fn run() -> io::Result<()> {
         _ = interrupt.recv() => (),
     }
     let _ = stop.send(());
-    let _ = stop_data.send(());
     match tokio::time::timeout(Duration::from_secs(5), &mut server).await {
         Ok(result) => result,
         Err(_) => {
@@ -137,52 +191,60 @@ async fn run() -> io::Result<()> {
     }
 }
 
-async fn open_data_listener(dir: &Path) -> io::Result<Option<(tls::DataListener, SocketAddr)>> {
-    let path = dir.join("https.json");
-    let Some(config) = https_config::HttpsConfig::open(&path)
+async fn shutdown(mut stopped: watch::Receiver<()>) {
+    let _ = stopped.changed().await;
+}
+
+fn open_rules(dir: &Path) -> Result<Arc<Store>, Arc<str>> {
+    let result = ProxyEngine::new().and_then(|engine| Store::open(dir.join("rules.json"), engine));
+    result.map(Arc::new).map_err(|err| {
+        eprintln!("HTTPS proxy disabled; could not initialize proxy rules: {err}");
+        err.to_string().into()
+    })
+}
+
+async fn open_data_listener(path: &Path) -> io::Result<Option<DataListeners>> {
+    let Some(config) = https_config::HttpsConfig::open(path)
         .map_err(|err| io::Error::new(err.kind(), format!("{path:?}: {err}")))?
     else {
         return Ok(None);
     };
-    let addr = config.listen;
-    let listener = tls::DataListener::bind_with_source(addr, move || config.certificates.load())
+    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let http_addr = config
+        .http_port()
+        .map(|port| SocketAddr::new(addr.ip(), port));
+    bind_data_listeners(addr, http_addr, move || config.certificate_paths())
         .await
-        .map_err(|err| io::Error::new(err.kind(), format!("HTTPS data listener {addr}: {err}")))?;
-    let addr = listener.local_addr()?;
-    Ok(Some((listener, addr)))
+        .map(Some)
 }
 
-fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    let read = || {
-        let check = |meta: fs::Metadata| {
-            if !meta.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "expected a regular file",
-                ));
-            }
-            if meta.len() > limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "file exceeds size limit",
-                ));
-            }
-            Ok(())
-        };
-        check(fs::metadata(path)?)?;
-        let file = File::open(path)?;
-        check(file.metadata()?)?;
-        let mut bytes = Vec::new();
-        file.take(limit + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "file exceeds size limit",
-            ));
-        }
-        Ok(bytes)
+// 443 使用标准的 80 → 443；自定义端口同时接收 HTTP 和 HTTPS。
+async fn bind_data_listeners(
+    addr: SocketAddr,
+    http_addr: Option<SocketAddr>,
+    source: impl Fn() -> io::Result<(PathBuf, PathBuf)> + Send + Sync + 'static,
+) -> io::Result<DataListeners> {
+    let http = if let Some(addr) = http_addr {
+        Some(TcpListener::bind(addr).await.map_err(|err| {
+            io::Error::new(err.kind(), format!("HTTP redirect listener {addr}: {err}"))
+        })?)
+    } else {
+        None
     };
-    read().map_err(|err| io::Error::new(err.kind(), format!("read {path:?}: {err}")))
+    let tls = tls::DataListener::bind_with_source(addr, http.is_none(), source)
+        .await
+        .map_err(|err| io::Error::new(err.kind(), format!("HTTPS data listener {addr}: {err}")))?;
+    let port = tls.local_addr()?.port();
+    Ok(DataListeners { tls, http, port })
+}
+
+impl DataListeners {
+    fn http_addr(&self) -> io::Result<SocketAddr> {
+        match &self.http {
+            Some(http) => http.local_addr(),
+            None => self.tls.local_addr(),
+        }
+    }
 }
 
 fn directory(key: &str) -> io::Result<PathBuf> {

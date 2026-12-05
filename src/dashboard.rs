@@ -20,6 +20,7 @@ use topcoat::{
 use crate::{
     APP_PREFIX, AppState, HttpsStatus,
     gateway::{self, Admin},
+    https_dashboard,
     store::{INVALID_HOST, Rule, SaveError, canonical_host},
 };
 
@@ -29,15 +30,14 @@ const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; form-action 'self'
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(&home(), get(show))
-        .route(
-            &manage(),
-            post(submit).layer(DefaultBodyLimit::max(32 * 1024)),
-        )
+        .route(&manage(), post(submit))
+        .route(&format!("{APP_PREFIX}/https"), https_dashboard::routes())
         .route(&stylesheet_path(), get(stylesheet))
+        .layer(DefaultBodyLimit::max(32 * 1024))
         .route_layer(middleware::from_fn(gateway::require_admin))
 }
 
-fn home() -> String {
+pub(crate) fn home() -> String {
     format!("{APP_PREFIX}/")
 }
 
@@ -45,7 +45,7 @@ fn manage() -> String {
     format!("{APP_PREFIX}/manage")
 }
 
-fn stylesheet_path() -> String {
+pub(crate) fn stylesheet_path() -> String {
     format!("{APP_PREFIX}/assets/app.css")
 }
 
@@ -58,11 +58,11 @@ fn csrf_mac(key: &[u8; 32], admin: Admin) -> CsrfMac {
     mac
 }
 
-fn csrf_token(key: &[u8; 32], admin: Admin) -> String {
+pub(crate) fn csrf_token(key: &[u8; 32], admin: Admin) -> String {
     hex::encode(csrf_mac(key, admin).finalize().into_bytes())
 }
 
-fn valid_csrf(key: &[u8; 32], admin: Admin, token: &str) -> bool {
+pub(crate) fn valid_csrf(key: &[u8; 32], admin: Admin, token: &str) -> bool {
     let mut decoded = [0; 32];
     hex::decode_to_slice(token, &mut decoded).is_ok()
         && csrf_mac(key, admin).verify_slice(&decoded).is_ok()
@@ -75,34 +75,16 @@ struct Page {
     csrf: String,
     revision: String,
     https: HttpsStatus,
-    rows: Vec<Row>,
+    rows: Vec<Rule>,
     count: usize,
     enabled_count: usize,
     editor: Option<Editor>,
-    remove: Option<Row>,
+    remove: Option<Rule>,
     saved: bool,
     stale: bool,
     error: String,
-}
-
-struct Row {
-    name: String,
-    host: String,
-    upstream: String,
-    https_url: String,
-    enabled: bool,
-}
-
-impl From<Rule> for Row {
-    fn from(rule: Rule) -> Self {
-        Self {
-            name: rule.name,
-            https_url: format!("https://{}/", rule.host),
-            host: rule.host,
-            upstream: rule.upstream,
-            enabled: rule.enabled,
-        }
-    }
+    rules_error: Option<std::sync::Arc<str>>,
+    https_saved: bool,
 }
 
 struct Editor {
@@ -121,12 +103,14 @@ impl Page {
             https,
             count: rules.len(),
             enabled_count: rules.iter().filter(|rule| rule.enabled).count(),
-            rows: rules.into_iter().map(Row::from).collect(),
+            rows: rules,
             editor: None,
             remove: None,
             saved: false,
             stale: false,
             error: String::new(),
+            rules_error: None,
+            https_saved: false,
         }
     }
 
@@ -150,16 +134,28 @@ impl Page {
                             <div>
                                 <h1>"飞牛反向代理管理"</h1>
                                 <p>"此管理页仅供飞牛管理员使用；代理流量按主机名通过独立 HTTPS 入口转发。"</p>
-                                if let HttpsStatus::Listening(addr) = &page.https {
-                                    <p>"HTTPS 监听地址：" <code>(addr.to_string())</code> "。表中链接使用公网 443 端口，可将 443 转发到监听端口；使用其他公网端口时请在网址中注明。"</p>
+                                if let HttpsStatus::Listening(https, http) = &page.https {
+                                    <p>"HTTPS 统一入口：" <code>(https.to_string())</code></p>
+                                    <p>"HTTP 自动跳转入口：" <code>(http.to_string())</code></p>
                                 } else if let HttpsStatus::Failed(reason) = &page.https {
                                     <p class="message error" role="alert">"HTTPS 未启动：" (reason.as_ref()) "。修正配置后请重启应用。"</p>
                                 } else {
-                                    <p>"HTTPS 未监听。请参照 README 的部署说明，在 " <code>"$TRIM_PKGVAR/https.json"</code> " 中配置监听地址和证书。"</p>
+                                    <p>"HTTPS 未监听。请在 HTTPS 设置中选择飞牛已有证书。"</p>
                                 }
                             </div>
-                            <a class="button primary" href=(format!("{}?new=1", page.home))>"新建规则"</a>
+                            <div class="row-actions">
+                                <a class="button" href=(format!("{APP_PREFIX}/https"))>"HTTPS 设置"</a>
+                                if page.rules_error.is_none() {
+                                    <a class="button primary" href=(format!("{}?new=1", page.home))>"新建规则"</a>
+                                }
+                            </div>
                         </header>
+                        if page.https_saved {
+                            <p class="message success" role="status">"HTTPS 设置已保存。请在飞牛应用中心重启应用以应用更改。"</p>
+                        }
+                        if let Some(reason) = &page.rules_error {
+                            <p class="message error" role="alert">"无法加载代理规则，业务入口未启动。原文件未修改。请检查 " <code>"$TRIM_PKGVAR/rules.json"</code> " 或恢复备份后重启：" (reason.as_ref())</p>
+                        }
                         if !page.error.is_empty() {
                             <p class="message error" role="alert">(page.error.as_str())</p>
                         } else if page.saved {
@@ -171,7 +167,9 @@ impl Page {
                         if let Some(row) = &page.remove {
                             (remove_view(cx, page, row))
                         }
-                        (list_view(cx, page))
+                        if page.rules_error.is_none() {
+                            (list_view(cx, page))
+                        }
                     </main>
                 </body>
             </html>
@@ -187,17 +185,29 @@ impl Page {
                 return message(StatusCode::INTERNAL_SERVER_ERROR, "无法渲染管理页。");
             }
         };
-        (
-            status,
-            [
-                (header::CACHE_CONTROL, "no-store"),
-                (header::CONTENT_SECURITY_POLICY, PAGE_CSP),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            ],
-            Html(body),
-        )
-            .into_response()
+        html_response(status, body)
     }
+}
+
+pub(crate) fn saved_redirect(parameter: &str) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Redirect::to(&format!("{}?{parameter}=1", home())),
+    )
+        .into_response()
+}
+
+pub(crate) fn html_response(status: StatusCode, body: String) -> Response {
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_SECURITY_POLICY, PAGE_CSP),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Html(body),
+    )
+        .into_response()
 }
 
 fn editor_view<'a>(cx: &'a Cx, page: &'a Page, draft: &'a Editor) -> topcoat::view::BoxView<'a> {
@@ -248,7 +258,7 @@ fn editor_view<'a>(cx: &'a Cx, page: &'a Page, draft: &'a Editor) -> topcoat::vi
     }.boxed()
 }
 
-fn remove_view<'a>(cx: &'a Cx, page: &'a Page, rule: &'a Row) -> topcoat::view::BoxView<'a> {
+fn remove_view<'a>(cx: &'a Cx, page: &'a Page, rule: &'a Rule) -> topcoat::view::BoxView<'a> {
     view! {
         <section class="panel confirm" aria-labelledby="remove-title">
             <h2 id="remove-title">"删除规则"</h2>
@@ -308,11 +318,26 @@ fn list_view<'a>(cx: &'a Cx, page: &'a Page) -> topcoat::view::BoxView<'a> {
     .boxed()
 }
 
-fn row_view<'a>(cx: &'a Cx, page: &'a Page, rule: &'a Row) -> topcoat::view::BoxView<'a> {
+fn row_view<'a>(cx: &'a Cx, page: &'a Page, rule: &'a Rule) -> topcoat::view::BoxView<'a> {
+    let url = match page.https {
+        HttpsStatus::Listening(addr, _) if rule.enabled && addr.port() == 443 => {
+            Some(format!("https://{}/", rule.host))
+        }
+        HttpsStatus::Listening(addr, _) if rule.enabled => {
+            Some(format!("https://{}:{}/", rule.host, addr.port()))
+        }
+        _ => None,
+    };
     view! {
         <tr>
             <th scope="row">(rule.name.as_str())</th>
-            <td><a href=(rule.https_url.as_str()) rel="noreferrer"><code>(rule.https_url.as_str())</code></a></td>
+            <td>
+                if let Some(url) = &url {
+                    <a href=(url.as_str()) target="_blank" rel="noopener noreferrer"><code>(url.as_str())</code></a>
+                } else {
+                    <code>(rule.host.as_str())</code>
+                }
+            </td>
             <td><code>(rule.upstream.as_str())</code></td>
             <td>
                 if rule.enabled {
@@ -337,7 +362,7 @@ fn row_view<'a>(cx: &'a Cx, page: &'a Page, rule: &'a Row) -> topcoat::view::Box
     }.boxed()
 }
 
-fn message(status: StatusCode, text: &'static str) -> Response {
+pub(crate) fn message(status: StatusCode, text: &'static str) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], text).into_response()
 }
 
@@ -348,7 +373,7 @@ async fn stylesheet() -> Response {
             (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        include_str!("../templates/dashboard.css"),
+        include_str!("../assets/dashboard.css"),
     )
         .into_response()
 }
@@ -360,6 +385,7 @@ struct ShowQuery {
     edit: String,
     remove: String,
     saved: String,
+    https_saved: String,
 }
 
 async fn show(
@@ -370,7 +396,17 @@ async fn show(
     let Ok(Query(query)) = query else {
         return message(StatusCode::BAD_REQUEST, "无法读取管理页参数。");
     };
-    let (rules, revision) = state.store.snapshot();
+    let token = csrf_token(&state.csrf_key, admin);
+    let store = match &state.store {
+        Ok(store) => store,
+        Err(reason) => {
+            let mut page = Page::new(vec![], String::new(), token, state.https.clone());
+            page.rules_error = Some(reason.clone());
+            page.https_saved = query.https_saved == "1";
+            return page.render_status(StatusCode::OK).await;
+        }
+    };
+    let (rules, revision) = store.snapshot();
     let mut editor = None;
     let mut remove = None;
     let mut missing = false;
@@ -393,21 +429,17 @@ async fn show(
         }
     } else if !query.remove.is_empty() {
         if let Some(rule) = rules.iter().find(|rule| rule.host == query.remove) {
-            remove = Some(Row::from(rule.clone()));
+            remove = Some(rule.clone());
         } else {
             missing = true;
         }
     }
 
-    let mut page = Page::new(
-        rules,
-        revision,
-        csrf_token(&state.csrf_key, admin),
-        state.https.clone(),
-    );
+    let mut page = Page::new(rules, revision, token, state.https.clone());
     page.editor = editor;
     page.remove = remove;
     page.saved = query.saved == "1";
+    page.https_saved = query.https_saved == "1";
     if missing {
         page.error = "这条规则已不存在，请从当前列表选择。".into();
     }
@@ -494,18 +526,20 @@ async fn submit(
         return message(StatusCode::BAD_REQUEST, "无法识别操作。");
     }
 
-    let (rules, revision) = state.store.snapshot();
+    let Ok(store) = &state.store else {
+        return message(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "规则未加载，原文件未修改。请恢复后重启应用。",
+        );
+    };
+    let (rules, revision) = store.snapshot();
     let err = if form.revision != revision {
         SaveError::Conflict
     } else {
         match replacement(&form, rules) {
-            Ok(rules) => match state.store.replace(rules, &form.revision).await {
+            Ok(rules) => match store.replace(rules, &form.revision).await {
                 Ok(()) => {
-                    return (
-                        [(header::CACHE_CONTROL, "no-store")],
-                        Redirect::to(&format!("{}?saved=1", home())),
-                    )
-                        .into_response();
+                    return saved_redirect("saved");
                 }
                 Err(err) => err,
             },
@@ -513,7 +547,7 @@ async fn submit(
         }
     };
 
-    let (rules, revision) = state.store.snapshot();
+    let (rules, revision) = store.snapshot();
     let mut page = Page::new(
         rules,
         revision,
@@ -618,7 +652,12 @@ mod tests {
             name: "\"><script>alert(1)</script>".into(),
             ..Submission::default()
         };
-        let mut page = Page::new(vec![], "new-revision".into(), "token".into(), None);
+        let mut page = Page::new(
+            vec![],
+            "new-revision".into(),
+            "token".into(),
+            HttpsStatus::Disabled,
+        );
         page.editor = Some(form.editor());
         page.error = STALE.into();
         page.stale = true;
