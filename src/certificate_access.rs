@@ -3,12 +3,59 @@ use crate::{directory, fnos_certs, https_config::HttpsConfig, security::Security
 use std::{
     collections::BTreeSet,
     env, fs, io,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output},
 };
 
 const TREE_LIMIT: usize = 4096;
+
+// Lifecycle scripts run as root, but the service owns only its data directory
+// and these fixed files. Preserve their contents and lock inodes across upgrades.
+fn prepare_data(dir: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    let directory = fs::File::open(dir)?;
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir() {
+        return Err(invalid("应用数据路径必须是目录。"));
+    }
+    for name in [
+        ".lifecycle.lock",
+        ".lock",
+        "service.pid",
+        "ferry.log",
+        "rules.json",
+        "https.json",
+    ] {
+        let path = dir.join(name);
+        let before = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if !before.is_file() || before.nlink() != 1 {
+            return Err(invalid(format!(
+                "应用数据文件 {path:?} 必须是普通文件，不能使用符号链接或硬链接。"
+            )));
+        }
+        // Read/write avoids blocking if a file is replaced by a FIFO while
+        // opening it. Do not truncate, read, or write its contents.
+        let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file()
+            || opened.nlink() != 1
+            || opened.dev() != before.dev()
+            || opened.ino() != before.ino()
+        {
+            return Err(invalid(format!(
+                "应用数据文件 {path:?} 在权限准备时发生变化。"
+            )));
+        }
+        std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    std::os::unix::fs::fchown(&directory, Some(uid), Some(gid))?;
+    directory.set_permissions(fs::Permissions::from_mode(metadata.mode() | 0o700))
+}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -48,7 +95,7 @@ impl PackageUser {
         let uid = number(Command::new("id").args(["-u", &name]))?;
         let gid = number(Command::new("id").args(["-g", &name]))?;
         if uid == 0 {
-            return Err(invalid("不能为 root 配置应用证书授权。"));
+            return Err(invalid("应用用户不能是 root。"));
         }
         Ok(Self { name, uid, gid })
     }
@@ -386,12 +433,20 @@ fn wizard_config() -> io::Result<HttpsConfig> {
 pub(crate) fn run(action: &str) -> io::Result<()> {
     if !matches!(
         action,
-        "check-settings" | "configure" | "prepare-certificates" | "revoke-certificates"
+        "check-settings"
+            | "configure"
+            | "prepare-data"
+            | "prepare-certificates"
+            | "revoke-certificates"
     ) {
         return Err(invalid("unknown Ferry command"));
     }
     if number(Command::new("id").arg("-u"))? != 0 {
-        return Err(invalid("证书授权命令只能由 root 生命周期脚本执行。"));
+        return Err(invalid("应用权限准备命令只能由 root 生命周期脚本执行。"));
+    }
+    if action == "prepare-data" {
+        let user = PackageUser::load()?;
+        return prepare_data(&directory("TRIM_PKGVAR")?, user.uid, user.gid);
     }
     // Fail before modifying ACLs if either tool is missing.
     checked_output(Command::new("getfacl").arg("--version"))?;
@@ -428,7 +483,74 @@ pub(crate) fn run(action: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn data_preparation_preserves_contents_and_lock_inodes_and_ignores_other_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let owner = fs::metadata(dir).unwrap();
+        let names = [
+            ".lifecycle.lock",
+            ".lock",
+            "service.pid",
+            "ferry.log",
+            "rules.json",
+            "https.json",
+        ];
+        let mut inodes = Vec::new();
+        for name in names {
+            let path = dir.join(name);
+            fs::write(&path, name).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            inodes.push(fs::metadata(path).unwrap().ino());
+        }
+        let unrelated = dir.join("other-data");
+        fs::write(&unrelated, "untouched").unwrap();
+        let unrelated_mode = fs::metadata(&unrelated).unwrap().mode();
+        for _ in 0..2 {
+            prepare_data(dir, owner.uid(), owner.gid()).unwrap();
+            for (name, inode) in names.into_iter().zip(&inodes) {
+                let path = dir.join(name);
+                let metadata = fs::metadata(&path).unwrap();
+                assert_eq!(metadata.ino(), *inode);
+                assert_eq!(metadata.uid(), owner.uid());
+                assert_eq!(metadata.gid(), owner.gid());
+                assert_eq!(metadata.mode() & 0o777, 0o600);
+                assert_eq!(fs::read_to_string(path).unwrap(), name);
+            }
+        }
+        assert_eq!(fs::metadata(&unrelated).unwrap().mode(), unrelated_mode);
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn data_preparation_rejects_links_and_non_regular_files_without_changing_their_targets() {
+        for hard_link in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("data");
+            fs::create_dir(&dir).unwrap();
+            let target = temp.path().join("outside");
+            fs::write(&target, "private").unwrap();
+            let before = fs::metadata(&target).unwrap();
+            let link = dir.join(".lifecycle.lock");
+            if hard_link {
+                fs::hard_link(&target, &link).unwrap();
+            } else {
+                symlink(&target, &link).unwrap();
+            }
+            assert!(prepare_data(&dir, before.uid(), before.gid()).is_err());
+            let after = fs::metadata(&target).unwrap();
+            assert_eq!(after.mode(), before.mode());
+            assert_eq!(after.uid(), before.uid());
+            assert_eq!(after.gid(), before.gid());
+            assert_eq!(fs::read_to_string(target).unwrap(), "private");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let owner = fs::metadata(temp.path()).unwrap();
+        fs::create_dir(temp.path().join(".lifecycle.lock")).unwrap();
+        assert!(prepare_data(temp.path(), owner.uid(), owner.gid()).is_err());
+    }
 
     struct Lifecycle {
         temp: tempfile::TempDir,
@@ -501,6 +623,7 @@ mod tests {
     #[test]
     fn startup_tool_failures_reach_the_application_center_after_certificate_preparation() {
         for (failure, expected) in [
+            ("data", "data permission denied"),
             ("privilege", "setpriv: permission denied"),
             ("lock", "flock: permission denied"),
         ] {
@@ -536,7 +659,7 @@ mod tests {
                 ("ferry", "#!/bin/sh\nexit 1\n"),
                 (
                     "certificate",
-                    "#!/bin/sh\necho 'Certificate access prepared' >&2\n",
+                    "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$TRACE\"\nif [ \"$1\" = prepare-data ] && [ \"$START_FAILURE\" = data ]; then echo 'data permission denied' >&2; exit 1; fi\nif [ \"$1\" = prepare-certificates ]; then echo 'Certificate access prepared' >&2; fi\n",
                 ),
             ] {
                 let path = root.join("cmd").join(name);
@@ -556,7 +679,13 @@ mod tests {
                 .unwrap();
             assert!(!output.status.success());
             let log = fs::read_to_string(log).unwrap();
-            assert_eq!(log.matches("Certificate access prepared").count(), 1);
+            if failure == "data" {
+                assert_eq!(fixture.trace(), "prepare-data\n");
+                assert!(!log.contains("Certificate access prepared"));
+            } else {
+                assert_eq!(fixture.trace(), "prepare-data\nprepare-certificates\n");
+                assert_eq!(log.matches("Certificate access prepared").count(), 1);
+            }
             assert_eq!(log.matches(expected).count(), 1, "{log}");
             if failure == "lock" {
                 assert_eq!(log.matches("无法取得服务启停锁。").count(), 1, "{log}");

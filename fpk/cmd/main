@@ -2,6 +2,7 @@
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+umask 077
 
 # Capture lifecycle-tool failures as well as our own messages. Open the log
 # while still root; the package user inherits stderr after setpriv and must
@@ -28,6 +29,11 @@ if [ "$(id -u)" = '0' ]; then
     package_uid=$(id -u "$TRIM_USERNAME") || fail '找不到飞牛应用用户。'
     [ "$package_uid" != '0' ] || fail '应用服务不能以 root 用户运行。'
     command -v setpriv >/dev/null 2>&1 || fail '找不到 setpriv，无法以应用用户绑定 80/443 端口。'
+    case "${1:-}" in
+        start|stop)
+            "$script_dir/certificate" prepare-data || fail '应用数据目录或运行文件权限准备失败。'
+            ;;
+    esac
     if [ "${1:-}" = start ]; then
         [ -x "$bin" ] || fail '后端程序缺失或不可执行。'
         # A certificate failure must leave the management page available for diagnosis.
@@ -58,7 +64,7 @@ case "${1:-}" in
         ;;
     start|stop)
         command -v flock >/dev/null 2>&1 || fail '找不到 flock。'
-        exec 9> "$TRIM_PKGVAR/.lifecycle.lock"
+        exec 9>> "$TRIM_PKGVAR/.lifecycle.lock"
         flock -x -w 30 9 || fail '无法取得服务启停锁。'
         ;;
     *) fail '用法：cmd/main start|stop|status' ;;
@@ -71,7 +77,6 @@ fi
 
 running && exit 0
 [ -x "$bin" ] || fail '后端程序缺失或不可执行。'
-umask 077
 nohup "$bin" </dev/null >> "$log_file" 2>&1 9>&- &
 child=$!
 tries=0
