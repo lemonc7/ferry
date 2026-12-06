@@ -1,6 +1,7 @@
 use crate::{
     config_io::{read_regular, write_json_owned},
     fnos_certs,
+    security::SecurityConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,6 +15,7 @@ const CONFIG_LIMIT: u64 = 32 * 1024;
 pub(crate) struct HttpsConfig {
     pub port: u16,           // 反代共用的HTTPS端口
     pub certificate: String, // 飞牛证书记录名称，例如*.example.com
+    pub security: SecurityConfig,
 }
 
 impl HttpsConfig {
@@ -36,13 +38,18 @@ impl HttpsConfig {
 
     // 从飞牛安装或配置向导构建
     pub(crate) fn new(port: u16, certificate: String) -> io::Result<Self> {
-        let mut config = Self { port, certificate };
+        let mut config = Self {
+            port,
+            certificate,
+            security: SecurityConfig::default(),
+        };
 
         config.normalize()?;
         Ok(config)
     }
 
     fn normalize(&mut self) -> io::Result<()> {
+        self.security.validate().map_err(invalid)?;
         if self.port == 0 || self.port == 80 {
             return Err(invalid(
                 "反代端口请使用 443 或其他非零端口；80 用于标准 HTTP 跳转。",
@@ -64,6 +71,7 @@ impl HttpsConfig {
     }
 
     pub(crate) fn save_for(&self, path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+        self.security.validate().map_err(invalid)?;
         write_json_owned(path, self, CONFIG_LIMIT, Some((uid, gid)))
     }
 
@@ -88,7 +96,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("https.json");
         assert!(HttpsConfig::open(&path).unwrap().is_none());
-        for bad in [
+        for mut bad in [
             json!({"port":0, "certificate":"*.example.test"}),
             json!({"port":80, "certificate":"*.example.test"}),
             json!({"port":65536, "certificate":"*.example.test"}),
@@ -96,9 +104,12 @@ mod tests {
             json!({"port":443, "certificate":"a.example.test,b.example.test"}),
             json!({"port":443, "certificate":"*.example.test", "httpRedirect":{"mode":"disabled"}}),
         ] {
+            bad["security"] = serde_json::to_value(SecurityConfig::default()).unwrap();
             fs::write(&path, bad.to_string()).unwrap();
             assert!(HttpsConfig::open(&path).is_err());
         }
+        fs::write(&path, r#"{"port":443,"certificate":"*.example.test"}"#).unwrap();
+        assert!(HttpsConfig::open(&path).is_err());
         for port in [443, 9443, 65535] {
             HttpsConfig::new(port, " *.EXAMPLE.test ".into())
                 .unwrap()
@@ -119,15 +130,24 @@ mod tests {
         fs::write(&original, "unchanged").unwrap();
         let path = dir.path().join("https.json");
         symlink(&original, &path).unwrap();
-        HttpsConfig::new(9443, "*.example.test".into())
-            .unwrap()
-            .save_for(&path, owner.uid(), owner.gid())
-            .unwrap();
+        let mut config = HttpsConfig::new(9443, "*.example.test".into()).unwrap();
+        config.security = SecurityConfig {
+            requests_per_second: 20,
+            ..Default::default()
+        };
+        config.save_for(&path, owner.uid(), owner.gid()).unwrap();
         assert_eq!(fs::read_to_string(original).unwrap(), "unchanged");
         let saved = fs::symlink_metadata(&path).unwrap();
         assert!(saved.is_file());
         assert_eq!((saved.uid(), saved.gid()), (owner.uid(), owner.gid()));
         assert_eq!(saved.permissions().mode() & 0o777, 0o600);
-        assert_eq!(HttpsConfig::open(&path).unwrap().unwrap().port, 9443);
+        let loaded = HttpsConfig::open(&path).unwrap().unwrap();
+        assert_eq!(loaded.port, 9443);
+        assert_eq!(loaded.security.requests_per_second, 20);
+        let saved = fs::read(&path).unwrap();
+        config.port = 1234;
+        config.security.max_connections = 100_001;
+        assert!(config.save_for(&path, owner.uid(), owner.gid()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), saved);
     }
 }

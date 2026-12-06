@@ -32,5 +32,74 @@
         ]
       }
     ]
+  },
+  {
+    "stepTitle": "安全设置（可选）",
+    "items": [
+      {
+        "type": "text",
+        "field": "wizard_allowlist_url",
+        "label": "IP 白名单地址",
+        "initValue": "",
+        "helpText": "留空关闭白名单。填写 HTTP(S) 地址后，仅允许列表中的 IP / CIDR 访问反代；建议 HTTPS。每天更新，获取失败时拒绝业务访问。",
+        "rules": [
+          {
+            "pattern": "^(https?://\\S+)?$",
+            "message": "请填写 HTTP(S) 地址，或留空关闭白名单"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_requests_per_second",
+        "label": "每 IP 每秒请求数",
+        "initValue": "0",
+        "helpText": "0 表示不限，最大 10000。限制新 HTTP 请求及 WebSocket 握手，超出返回 429。",
+        "rules": [
+          {
+            "required": true,
+            "message": "请填写非负整数，0 表示不限"
+          },
+          {
+            "pattern": "^[0-9]{1,6}$",
+            "message": "请输入非负整数"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_connections_per_ip",
+        "label": "每 IP 连接上限",
+        "initValue": "0",
+        "helpText": "0 表示不限，最大 10000。包含握手中、保活和 WebSocket 连接，超限关闭新连接。",
+        "rules": [
+          {
+            "required": true,
+            "message": "请填写非负整数，0 表示不限"
+          },
+          {
+            "pattern": "^[0-9]{1,6}$",
+            "message": "请输入非负整数"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_max_connections",
+        "label": "全局连接上限",
+        "initValue": "0",
+        "helpText": "0 表示不限，最大 100000。所有业务域名和入口共用额度，不影响飞牛管理入口。保存后运行中的应用会重启，连接和流量统计清零。",
+        "rules": [
+          {
+            "required": true,
+            "message": "请填写非负整数，0 表示不限"
+          },
+          {
+            "pattern": "^[0-9]{1,6}$",
+            "message": "请输入非负整数"
+          }
+        ]
+      }
+    ]
   }
 ]

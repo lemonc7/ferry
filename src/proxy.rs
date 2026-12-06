@@ -40,9 +40,10 @@ const FORWARDED_IP: HeaderName = HeaderName::from_static("x-forwarded-for");
 
 // 在TCP连接器外部包一层，支持HTTP和HTTPS
 type Connector = HttpsConnector<HttpConnector>;
+pub(crate) type HttpClient = Client<Connector, Body>;
 
 pub(crate) struct ProxyEngine {
-    client: Client<Connector, Body>, // 多条规则共用的上游客户端，带连接池
+    client: HttpClient, // 多条规则共用的上游客户端，带连接池
 }
 
 // 一条编译好的转发规则
@@ -51,27 +52,8 @@ pub(crate) type ProxyRoute = ReverseProxy<Connector>;
 impl ProxyEngine {
     // 创建客户端和连接池
     pub(crate) fn new() -> io::Result<Self> {
-        let mut tcp = HttpConnector::new();
-        // 不在这层限死为HTTP
-        tcp.enforce_http(false);
-        // 建TCP连接，最多等3s
-        tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
-        // 开TCP_NODELAY，减少小包等待
-        tcp.set_nodelay(true);
-
-        let connector = HttpsConnectorBuilder::new()
-            .with_native_roots()? // 用系统信任的根证书验证HTTPS上游
-            .https_or_http() // 允许连HTTP和HTTPS
-            .enable_http1() // 使用HTTP/1
-            .wrap_connector(tcp);
-
         Ok(Self {
-            client: Client::builder(TokioExecutor::new()) // 将后台任务交给tokio
-                .pool_timer(TokioTimer::new()) // 连接池用tokio计时
-                .pool_idle_timeout(Duration::from_secs(60)) // 空闲连接保留最多60s
-                .pool_max_idle_per_host(8) // 每个上游最多留8条空闲连接
-                .retry_canceled_requests(false) // 关闭客户端自动重试行为
-                .build(connector),
+            client: http_client()?,
         })
     }
 
@@ -125,8 +107,31 @@ impl ProxyEngine {
     }
 }
 
+pub(crate) fn http_client() -> io::Result<HttpClient> {
+    let mut tcp = HttpConnector::new();
+    // 不在这层限死为HTTP
+    tcp.enforce_http(false);
+    // 建TCP连接，最多等3s
+    tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    // 开TCP_NODELAY，减少小包等待
+    tcp.set_nodelay(true);
+
+    let connector = HttpsConnectorBuilder::new()
+        .with_native_roots()? // 用系统信任的根证书验证HTTPS上游
+        .https_or_http() // 允许连HTTP和HTTPS
+        .enable_http1() // 使用HTTP/1
+        .wrap_connector(tcp);
+
+    Ok(Client::builder(TokioExecutor::new()) // 将后台任务交给tokio
+        .pool_timer(TokioTimer::new()) // 连接池用tokio计时
+        .pool_idle_timeout(Duration::from_secs(60)) // 空闲连接保留最多60s
+        .pool_max_idle_per_host(8) // 每个上游最多留8条空闲连接
+        .retry_canceled_requests(false) // 关闭客户端自动重试行为
+        .build(connector))
+}
+
 // 限制上游地址格式
-fn validate_upstream(raw: &str) -> Result<(), &'static str> {
+pub(crate) fn validate_upstream(raw: &str) -> Result<(), &'static str> {
     const ORIGIN: &str =
         "upstream must be an HTTP(S) origin without credentials, path, query or fragment";
     let uri: Uri = raw.parse().map_err(|_| ORIGIN)?;
@@ -195,9 +200,9 @@ async fn dispatch(
     connection: &DataConnection,
     lookup: impl FnOnce(&str) -> Option<Arc<ProxyRoute>>,
 ) -> Response {
-    // 拒绝CONNECT方法
-    if req.method() == Method::CONNECT {
-        return (StatusCode::METHOD_NOT_ALLOWED, "CONNECT is not supported").into_response();
+    // 拒绝隧道和请求回显
+    if matches!(*req.method(), Method::CONNECT | Method::TRACE) {
+        return (StatusCode::METHOD_NOT_ALLOWED, "method is not supported").into_response();
     }
     if !is_origin_target(req.uri()) {
         return (StatusCode::BAD_REQUEST, "invalid proxy request target").into_response();
@@ -275,7 +280,7 @@ pub(crate) fn is_origin_target(uri: &Uri) -> bool {
         && uri.authority().is_none()
         && uri.path_and_query().is_some_and(|target| {
             let path = target.path();
-            path.starts_with('/') && !path.starts_with("//")
+            path.starts_with('/') && crate::security::safe_path(path)
         })
 }
 
@@ -448,9 +453,25 @@ mod tests {
     impl Server {
         async fn start(router: Router) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let security = Arc::new(crate::security::Security::open(
+                dir.path().join("https.json"),
+            ));
+            let addr = listener.local_addr().unwrap();
+            let listener = crate::traffic::HttpListener {
+                tcp: listener,
+                security: Arc::clone(&security),
+            };
             Self(
-                listener.local_addr().unwrap(),
-                tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+                addr,
+                tokio::spawn(async move {
+                    axum::serve(
+                        listener,
+                        router.into_make_service_with_connect_info::<DataConnection>(),
+                    )
+                    .await
+                    .unwrap()
+                }),
             )
         }
 
@@ -469,6 +490,7 @@ mod tests {
         DataConnection {
             peer: "192.0.2.10:41234".parse().unwrap(),
             server_name: Some(name.into()),
+            meter: None,
         }
     }
 
@@ -528,17 +550,21 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
         }
-        let connect = axum::http::Request::builder()
-            .method(Method::CONNECT)
-            .uri("example.test:443")
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            dispatch(connect, &connection(HOST), |_| panic!("routed CONNECT"))
+        for (method, target) in [(Method::CONNECT, "example.test:443"), (Method::TRACE, "/")] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(target)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                dispatch(req, &connection(HOST), |_| panic!(
+                    "routed forbidden method"
+                ))
                 .await
                 .status(),
-            StatusCode::METHOD_NOT_ALLOWED
-        );
+                StatusCode::METHOD_NOT_ALLOWED
+            );
+        }
 
         let mut disabled = rule("off.example.test", "http://localhost");
         disabled.enabled = false;
@@ -744,29 +770,41 @@ mod tests {
             get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
                 assert_eq!(headers[header::COOKIE], "jellyfin=1");
                 ws.protocols(["echo"]).on_upgrade(|mut socket| async move {
-                    if let Some(Ok(message)) = socket.recv().await {
-                        socket.send(message).await.unwrap();
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if socket.send(message).await.is_err() {
+                            break;
+                        }
                     }
                 })
             }),
         ))
         .await;
-        let routes = Arc::new(
-            ProxyEngine::new()
-                .unwrap()
-                .compile(&[rule(HOST, &upstream.origin())])
-                .unwrap(),
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            Store::open(dir.path().join("rules.json"), ProxyEngine::new().unwrap()).unwrap(),
         );
-        let proxy =
-            Server::start(
-                Router::new().fallback(move |req: Request| {
-                    let routes = routes.clone();
-                    async move {
-                        dispatch(req, &connection(HOST), |host| routes.get(host).cloned()).await
-                    }
-                }),
-            )
-            .await;
+        store
+            .replace(vec![rule(HOST, &upstream.origin())], "0")
+            .await
+            .unwrap();
+        let service = store.service(HOST).unwrap();
+        let state = crate::DataState {
+            store,
+            port: 443,
+            security: Arc::new(crate::security::Security::open(
+                dir.path().join("https.json"),
+            )),
+        };
+        let proxy = Server::start(Router::new().fallback(
+            move |ConnectInfo(mut connection): ConnectInfo<DataConnection>, req: Request| {
+                let state = state.clone();
+                async move {
+                    connection.server_name = Some(HOST.into());
+                    crate::data_request(State(state), ConnectInfo(connection), req).await
+                }
+            },
+        ))
+        .await;
         let mut req = format!("ws://{}/socket", proxy.0)
             .into_client_request()
             .unwrap();
@@ -779,6 +817,8 @@ mod tests {
         let (mut socket, response) = timeout(LIMIT, connect_async(req)).await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
         assert_eq!(response.headers()["sec-websocket-protocol"], "echo");
+        let before = service.stats();
+        assert_eq!(before.connections, 1);
         socket.send(Message::text("hello")).await.unwrap();
         let message = timeout(LIMIT, socket.next())
             .await
@@ -786,5 +826,17 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(message, Message::text("hello"));
+        let after = service.stats();
+        assert_eq!(after.connections, 1);
+        assert!(after.uploaded > before.uploaded);
+        assert!(after.downloaded > before.downloaded);
+        drop(socket);
+        timeout(LIMIT, async {
+            while service.stats().connections != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

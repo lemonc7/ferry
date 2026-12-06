@@ -1,5 +1,5 @@
 //! One-shot lifecycle commands. The HTTP service never calls these commands.
-use crate::{directory, fnos_certs, https_config::HttpsConfig, tls};
+use crate::{directory, fnos_certs, https_config::HttpsConfig, security::SecurityConfig, tls};
 use std::{
     collections::BTreeSet,
     env, fs, io,
@@ -374,7 +374,13 @@ fn wizard_config() -> io::Result<HttpsConfig> {
         .map_err(|_| invalid("HTTPS 端口必须是 1–65535 的整数。"))?;
     let certificate = env::var("wizard_certificate")
         .map_err(|_| invalid("请在飞牛应用设置中填写系统证书名称。"))?;
-    HttpsConfig::new(port, certificate)
+    let mut config = HttpsConfig::new(port, certificate)?;
+    config.security = SecurityConfig::from_wizard(|name| match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(invalid("应用安全设置须为 UTF-8 文本。")),
+    })?;
+    Ok(config)
 }
 
 pub(crate) fn run(action: &str) -> io::Result<()> {

@@ -6,12 +6,15 @@ mod gateway;
 mod http_redirect;
 mod https_config;
 mod proxy;
+mod security;
 mod store;
 mod tls;
+mod traffic;
 
 use axum::{
     Router,
     extract::{ConnectInfo, Request, State},
+    response::IntoResponse,
     serve::Listener,
 };
 use gateway::Gateway;
@@ -41,6 +44,7 @@ pub(crate) struct AppState {
     pub(crate) store: Result<Arc<Store>, Arc<str>>,
     pub(crate) csrf_key: [u8; 32],
     pub(crate) https: HttpsStatus,
+    pub(crate) security: Arc<security::Security>,
 }
 
 #[derive(Clone)]
@@ -54,11 +58,12 @@ pub(crate) enum HttpsStatus {
 struct DataState {
     store: Arc<Store>,
     port: u16,
+    security: Arc<security::Security>,
 }
 
 struct DataListeners {
     tls: tls::DataListener,
-    http: Option<TcpListener>,
+    http: Option<traffic::HttpListener>,
     port: u16,
 }
 
@@ -75,6 +80,12 @@ async fn data_request(
     ConnectInfo(connection): ConnectInfo<tls::DataConnection>,
     req: Request,
 ) -> axum::response::Response {
+    if let Some(response) = attribute_connection(&req, &connection, &state.store) {
+        return response;
+    }
+    if let Some(denial) = state.security.denial(connection.peer.ip()) {
+        return denial;
+    }
     if connection.server_name.is_some() {
         proxy::handle(State(state.store), ConnectInfo(connection), req).await
     } else {
@@ -82,12 +93,22 @@ async fn data_request(
     }
 }
 
-fn redirect_app(state: DataState) -> Router {
-    Router::new()
-        .fallback(|State(state): State<DataState>, req: Request| async move {
-            http_redirect::respond(req, &state.store, state.port)
-        })
-        .with_state(state)
+fn attribute_connection(
+    req: &Request,
+    connection: &tls::DataConnection,
+    store: &Store,
+) -> Option<axum::response::Response> {
+    let meter = connection.meter.as_ref()?;
+    let (host, _) = proxy::request_host(req.headers())?;
+    if connection
+        .server_name
+        .as_ref()
+        .is_some_and(|name| !host.eq_ignore_ascii_case(name))
+    {
+        return None;
+    }
+    let service = store.service(&host)?;
+    (!meter.bind(service)).then(|| axum::http::StatusCode::MISDIRECTED_REQUEST.into_response())
 }
 
 #[tokio::main]
@@ -140,6 +161,8 @@ async fn run() -> io::Result<()> {
 
     tracing::debug!(app_dir = %app_dir.display(), data_dir = %data_dir.display(), "Application directories resolved");
     let store = open_rules(&data_dir);
+    let security = Arc::new(security::Security::open(data_dir.join("https.json")));
+    let security_refresh = tokio::spawn(Arc::clone(&security).run());
     let mut csrf_key = [0; 32];
     getrandom::fill(&mut csrf_key).map_err(|err| io::Error::other(err.to_string()))?;
     let mut term = signal(SignalKind::terminate())?;
@@ -147,7 +170,7 @@ async fn run() -> io::Result<()> {
     let gateway = Gateway::bind(app_dir.join("app.sock"))?;
     let https_file = data_dir.join("https.json");
     let (data, https) = if let Ok(store) = &store {
-        match open_data_listener(&https_file).await {
+        match open_data_listener(&https_file, Arc::clone(&security)).await {
             Ok(Some(listeners)) => {
                 let addr = listeners.tls.local_addr()?;
                 tracing::info!(https = %addr, http = %listeners.http_addr()?, "Proxy listeners ready");
@@ -170,6 +193,7 @@ async fn run() -> io::Result<()> {
         store,
         csrf_key,
         https,
+        security: Arc::clone(&security),
     });
     let (stop, stopped) = watch::channel(());
     let stopped_data = stopped.clone();
@@ -180,6 +204,7 @@ async fn run() -> io::Result<()> {
         let state = DataState {
             store,
             port: listeners.port,
+            security,
         };
         let https = axum::serve(
             listeners.tls,
@@ -188,9 +213,12 @@ async fn run() -> io::Result<()> {
         .with_graceful_shutdown(shutdown(stopped_data.clone()));
         let http = async move {
             if let Some(listener) = listeners.http {
-                axum::serve(listener, redirect_app(state))
-                    .with_graceful_shutdown(shutdown(stopped_data))
-                    .await?;
+                axum::serve(
+                    listener,
+                    proxy_app(state).into_make_service_with_connect_info::<tls::DataConnection>(),
+                )
+                .with_graceful_shutdown(shutdown(stopped_data))
+                .await?;
             }
             Ok(())
         };
@@ -210,6 +238,7 @@ async fn run() -> io::Result<()> {
         _ = interrupt.recv() => (),
     }
     tracing::info!("Stopping Ferry");
+    security_refresh.abort();
     let _ = stop.send(());
     match tokio::time::timeout(Duration::from_secs(5), &mut server).await {
         Ok(result) => result,
@@ -232,7 +261,10 @@ fn open_rules(dir: &Path) -> Result<Arc<Store>, Arc<str>> {
     })
 }
 
-async fn open_data_listener(path: &Path) -> io::Result<Option<DataListeners>> {
+async fn open_data_listener(
+    path: &Path,
+    security: Arc<security::Security>,
+) -> io::Result<Option<DataListeners>> {
     let Some(config) = https_config::HttpsConfig::open(path)
         .map_err(|err| io::Error::new(err.kind(), format!("{path:?}: {err}")))?
     else {
@@ -242,9 +274,14 @@ async fn open_data_listener(path: &Path) -> io::Result<Option<DataListeners>> {
     let http_addr = config
         .http_port()
         .map(|port| SocketAddr::new(addr.ip(), port));
-    bind_data_listeners(addr, http_addr, move || config.certificate_paths())
-        .await
-        .map(Some)
+    bind_data_listeners(
+        addr,
+        http_addr,
+        move || config.certificate_paths(),
+        security,
+    )
+    .await
+    .map(Some)
 }
 
 // 443 使用标准的 80 → 443；自定义端口同时接收 HTTP 和 HTTPS。
@@ -252,15 +289,20 @@ async fn bind_data_listeners(
     addr: SocketAddr,
     http_addr: Option<SocketAddr>,
     source: impl Fn() -> io::Result<(PathBuf, PathBuf)> + Send + Sync + 'static,
+    security: Arc<security::Security>,
 ) -> io::Result<DataListeners> {
     let http = if let Some(addr) = http_addr {
-        Some(TcpListener::bind(addr).await.map_err(|err| {
+        let tcp = TcpListener::bind(addr).await.map_err(|err| {
             io::Error::new(err.kind(), format!("HTTP redirect listener {addr}: {err}"))
-        })?)
+        })?;
+        Some(traffic::HttpListener {
+            tcp,
+            security: Arc::clone(&security),
+        })
     } else {
         None
     };
-    let tls = tls::DataListener::bind_with_source(addr, http.is_none(), source)
+    let tls = tls::DataListener::bind_with_source(addr, http.is_none(), source, security)
         .await
         .map_err(|err| io::Error::new(err.kind(), format!("HTTPS data listener {addr}: {err}")))?;
     let port = tls.local_addr()?.port();

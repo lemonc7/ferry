@@ -29,7 +29,11 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
-use crate::config_io::read_regular;
+use crate::{
+    config_io::read_regular,
+    security::Security,
+    traffic::{ConnectionMeter, HttpListener, TrackedIo},
+};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -41,6 +45,7 @@ const MAX_PRIVATE_KEY_BYTES: u64 = 64 * 1024;
 pub(crate) struct DataConnection {
     pub peer: SocketAddr,
     pub server_name: Option<String>,
+    pub meter: Option<Arc<ConnectionMeter>>,
 }
 
 impl Connected<IncomingStream<'_, DataListener>> for DataConnection {
@@ -51,13 +56,27 @@ impl Connected<IncomingStream<'_, DataListener>> for DataConnection {
                 DataStream::Tls(tls) => tls.get_ref().1.server_name().map(str::to_owned),
                 DataStream::Http(_) => None,
             },
+            meter: Some(match stream.io() {
+                DataStream::Tls(tls) => tls.get_ref().0.meter(),
+                DataStream::Http(tcp) => tcp.meter(),
+            }),
+        }
+    }
+}
+
+impl Connected<IncomingStream<'_, HttpListener>> for DataConnection {
+    fn connect_info(stream: IncomingStream<'_, HttpListener>) -> Self {
+        Self {
+            peer: *stream.remote_addr(),
+            server_name: None,
+            meter: Some(stream.io().meter()),
         }
     }
 }
 
 pub(crate) enum DataStream {
-    Tls(Box<TlsStream<TcpStream>>),
-    Http(TcpStream),
+    Tls(Box<TlsStream<TrackedIo<TcpStream>>>),
+    Http(TrackedIo<TcpStream>),
 }
 
 impl AsyncRead for DataStream {
@@ -129,6 +148,7 @@ pub(crate) struct DataListener {
     refresh: JoinHandle<()>,
     handshakes: JoinSet<Option<Accepted>>,
     accept_after: Instant,
+    security: Arc<Security>,
 }
 
 impl DataListener {
@@ -136,6 +156,7 @@ impl DataListener {
         addr: SocketAddr,
         allow_http: bool,
         source: impl Fn() -> io::Result<CertPaths> + Send + Sync + 'static,
+        security: Arc<Security>,
     ) -> io::Result<Self> {
         let source: Arc<CertSource> = Arc::new(source);
         let mut loaded = read_config(Arc::clone(&source), None).await?;
@@ -173,6 +194,7 @@ impl DataListener {
             refresh,
             handshakes: JoinSet::new(),
             accept_after: Instant::now(),
+            security,
         })
     }
 }
@@ -202,6 +224,10 @@ impl Listener for DataListener {
                 }, if room => {
                     match result {
                         Ok((tcp, peer)) => {
+                            let Some(tcp) = self.security.track(tcp, peer) else {
+                                tokio::task::yield_now().await;
+                                continue;
+                            };
                             let acceptor = TlsAcceptor::from(Arc::clone(&self.config.borrow()));
                             let allow_http = self.allow_http;
                             self.handshakes.spawn(async move {
@@ -209,7 +235,7 @@ impl Listener for DataListener {
                                 let stream = time::timeout(HANDSHAKE_TIMEOUT, async {
                                     if allow_http {
                                         let mut first = [0];
-                                        if tcp.peek(&mut first).await.ok()? == 0 {
+                                        if tcp.get_ref().peek(&mut first).await.ok()? == 0 {
                                             return None;
                                         }
                                         // TLS ClientHello starts with record type 0x16. HTTP/1
@@ -360,6 +386,109 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn pending_handshakes_obey_connection_limits_and_failures_release_the_slot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        #[derive(Debug)]
+        struct NoCertificate;
+        impl ResolvesServerCert for NoCertificate {
+            fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+                None
+            }
+        }
+        async fn wait_connections(security: &Security, count: usize) {
+            time::timeout(Duration::from_secs(3), async {
+                while security.traffic.connections() != count {
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let security = Security::for_test(
+            dir.path().join("https.json"),
+            crate::security::SecurityConfig {
+                connections_per_ip: 1,
+                ..Default::default()
+            },
+        );
+        #[allow(deprecated)]
+        let provider = Arc::new(ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(NoCertificate));
+        let (_publish, config) = watch::channel(Arc::new(config));
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = DataListener {
+            tcp,
+            allow_http: true,
+            config,
+            refresh: tokio::spawn(std::future::pending()),
+            handshakes: JoinSet::new(),
+            accept_after: Instant::now(),
+            security: Arc::clone(&security),
+        };
+        let router =
+            axum::Router::new().fallback(
+                |axum::extract::ConnectInfo(connection): axum::extract::ConnectInfo<
+                    DataConnection,
+                >| async move {
+                    assert!(connection.server_name.is_none());
+                    "ok"
+                },
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<DataConnection>(),
+            )
+            .await
+            .unwrap();
+        });
+        let first = TcpStream::connect(addr).await.unwrap();
+        wait_connections(&security, 1).await;
+        let mut refused = TcpStream::connect(addr).await.unwrap();
+        let result = time::timeout(Duration::from_secs(3), refused.read(&mut [0; 1]))
+            .await
+            .unwrap();
+        assert!(matches!(result, Ok(0)) || result.is_err());
+        drop(first);
+        wait_connections(&security, 0).await;
+
+        let mut broken_tls = TcpStream::connect(addr).await.unwrap();
+        broken_tls
+            .write_all(&[0x16, 0x03, 0x03, 0x00, 0x00])
+            .await
+            .unwrap();
+        broken_tls.shutdown().await.unwrap();
+        let _ = time::timeout(
+            Duration::from_secs(3),
+            broken_tls.read_to_end(&mut Vec::new()),
+        )
+        .await
+        .unwrap();
+        wait_connections(&security, 0).await;
+
+        let mut plain = TcpStream::connect(addr).await.unwrap();
+        plain
+            .write_all(b"GET / HTTP/1.1\r\nHost: test.example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        time::timeout(Duration::from_secs(3), plain.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        assert!(response.ends_with(b"ok"));
+        wait_connections(&security, 0).await;
+        server.abort();
+    }
 
     #[test]
     fn certificate_paths_are_read_again_and_must_be_bounded_regular_files() {

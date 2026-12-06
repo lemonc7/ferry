@@ -4,7 +4,7 @@ use axum::{
         DefaultBodyLimit, Query, State,
         rejection::{FormRejection, QueryRejection},
     },
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware,
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -21,15 +21,17 @@ use crate::{
     APP_PREFIX, AppState, HttpsStatus,
     gateway::{self, Admin},
     store::{INVALID_HOST, Rule, SaveError, canonical_host},
+    traffic::{Stats, format_bytes},
 };
 
 const STALE: &str = "规则列表已有更新。请从下方列表重新打开规则，确认最新配置后再提交。";
-const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'";
+const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'";
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(&home(), get(show))
         .route(&manage(), post(submit))
+        .route(&format!("{APP_PREFIX}/traffic"), get(traffic_stats))
         .route(&stylesheet_path(), get(stylesheet))
         .route(&format!("{APP_PREFIX}/assets/app.js"), get(script))
         .route(&format!("{APP_PREFIX}/assets/icon.png"), get(icon))
@@ -96,6 +98,8 @@ struct Page {
     stale: bool,
     error: String,
     rules_error: Option<std::sync::Arc<str>>,
+    security_status: Option<String>,
+    traffic: std::collections::HashMap<String, Stats>,
 }
 
 struct Editor {
@@ -104,7 +108,13 @@ struct Editor {
 }
 
 impl Page {
-    fn new(rules: Vec<Rule>, revision: String, csrf: String, https: HttpsStatus) -> Self {
+    fn new(
+        rules: Vec<Rule>,
+        revision: String,
+        csrf: String,
+        https: HttpsStatus,
+        security_status: Option<String>,
+    ) -> Self {
         Self {
             home: home(),
             manage: manage(),
@@ -118,6 +128,8 @@ impl Page {
             stale: false,
             error: String::new(),
             rules_error: None,
+            security_status,
+            traffic: Default::default(),
         }
     }
 
@@ -136,10 +148,10 @@ impl Page {
                     <script src=(format!("{APP_PREFIX}/assets/app.js")) defer=""></script>
                 </head>
                 <body>
-                    <main class="dashboard">
+                    <main class="dashboard" data-home=(page.home.as_str())>
                         (app_header(cx, page.rules_error.is_none()))
                         if let HttpsStatus::Failed(reason) = &page.https {
-                            <p class="message error" role="alert">"HTTPS 未启动："(reason.as_ref())"。请在飞牛应用设置中检查证书与端口。"</p>
+                            <p class="message error" role="alert">"HTTPS 未启动："(reason.as_ref())"。请在飞牛应用设置中检查证书、端口与安全选项。"</p>
                         }
                         if let Some(reason) = &page.rules_error {
                             <div class="message error" role="alert">
@@ -148,10 +160,13 @@ impl Page {
                             </div>
                         }
                         if !page.error.is_empty() && page.editor.is_none() && page.remove.is_none() {
-                            <p class="message error" role="alert">(page.error.as_str())</p>
+                            <p class="message error" role="alert" data-rule-error="">(page.error.as_str())</p>
                         }
                         if page.rules_error.is_none() {
                             (list_view(cx, page))
+                        }
+                        if let Some(status) = &page.security_status {
+                            <p class="security-status muted">(status.as_str())</p>
                         }
                         if let Some(draft) = &page.editor {
                             (editor_view(cx, page, draft))
@@ -181,6 +196,24 @@ fn home_redirect() -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Redirect::to(&home())).into_response()
 }
 
+async fn traffic_stats(State(state): State<AppState>) -> Response {
+    let Ok(store) = state.store else {
+        return message(StatusCode::SERVICE_UNAVAILABLE, "规则尚未加载。");
+    };
+    let services: serde_json::Map<_, _> = store.service_stats().into_iter().map(|(host, stats)| (host,
+        serde_json::json!({ "connections": stats.connections, "uploaded": format_bytes(stats.uploaded), "downloaded": format_bytes(stats.downloaded) })
+    )).collect();
+    (
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        serde_json::json!({ "services": services }).to_string(),
+    )
+        .into_response()
+}
+
 fn html_response(status: StatusCode, body: String) -> Response {
     (
         status,
@@ -203,7 +236,7 @@ fn editor_view<'a>(cx: &'a Cx, page: &'a Page, draft: &'a Editor) -> topcoat::vi
         "编辑服务"
     };
     view! {
-        <dialog open="" class="rule-dialog" aria-labelledby="editor-title" data-close-url=(page.home.as_str())>
+        <dialog open="" class="rule-dialog" aria-labelledby="editor-title">
             <header class="dialog-header">
                 <h2 id="editor-title">(title)</h2>
                 <a class="close-button" href=(page.home.as_str()) aria-label="关闭">"×"</a>
@@ -237,7 +270,7 @@ fn editor_view<'a>(cx: &'a Cx, page: &'a Page, draft: &'a Editor) -> topcoat::vi
 
 fn remove_view<'a>(cx: &'a Cx, page: &'a Page, rule: &'a Rule) -> topcoat::view::BoxView<'a> {
     view! {
-        <dialog open="" class="rule-dialog confirm-dialog" aria-labelledby="remove-title" data-close-url=(page.home.as_str())>
+        <dialog open="" class="rule-dialog confirm-dialog" aria-labelledby="remove-title">
             <header class="dialog-header"><h2 id="remove-title">"删除"</h2><a class="close-button" href=(page.home.as_str()) aria-label="关闭">"×"</a></header>
             <p>"确认删除「"(rule.name.as_str())"」？"</p>
             if !page.error.is_empty() {
@@ -263,7 +296,7 @@ fn tokens<'a>(cx: &'a Cx, page: &'a Page, original: &'a str) -> topcoat::view::B
 
 fn list_view<'a>(cx: &'a Cx, page: &'a Page) -> topcoat::view::BoxView<'a> {
     view! {
-        <section class="rules-panel" aria-label="代理服务">
+        <section class="rules-panel" aria-label="代理服务" data-traffic-url=(format!("{APP_PREFIX}/traffic"))>
             if page.rows.is_empty() {
                 <div class="empty"><p>"暂无服务"</p></div>
             } else {
@@ -290,9 +323,17 @@ fn row_view<'a>(cx: &'a Cx, page: &'a Page, rule: &'a Rule) -> topcoat::view::Bo
         }
         _ => None,
     };
+    let stats = page.traffic.get(&rule.host).copied().unwrap_or_default();
     view! {
         <tr>
-            <th scope="row" class="service-cell"><a class="service-link" href=(format!("{}?edit={}", page.home, rule.host))>(rule.name.as_str())</a></th>
+            <th scope="row" class="service-cell">
+                <a class="service-link" href=(format!("{}?edit={}", page.home, rule.host))>(rule.name.as_str())</a>
+                <div class="service-traffic" data-traffic-host=(rule.host.as_str())>
+                    <span class="traffic-item connection-count" title="当前连接数"><span aria-hidden="true">"⇄"</span><span class="sr-only">"当前连接数 "</span><span data-traffic-connections="">(stats.connections)</span></span>
+                    <span class="traffic-item" title="累计上传：客户端 → Ferry"><span aria-hidden="true">"↑"</span><span class="sr-only">"累计上传 "</span><span data-traffic-uploaded="">(format_bytes(stats.uploaded))</span></span>
+                    <span class="traffic-item" title="累计下载：Ferry → 客户端"><span aria-hidden="true">"↓"</span><span class="sr-only">"累计下载 "</span><span data-traffic-downloaded="">(format_bytes(stats.downloaded))</span></span>
+                </div>
+            </th>
             <td class="domain-cell">
                 if let Some(url) = &url {
                     <a href=(url.as_str()) target="_blank" rel="noopener noreferrer">(rule.host.as_str())</a>
@@ -367,7 +408,13 @@ async fn show(
     let store = match &state.store {
         Ok(store) => store,
         Err(reason) => {
-            let mut page = Page::new(vec![], String::new(), token, state.https.clone());
+            let mut page = Page::new(
+                vec![],
+                String::new(),
+                token,
+                state.https.clone(),
+                state.security.status(),
+            );
             page.rules_error = Some(reason.clone());
             return page.render_status(StatusCode::OK).await;
         }
@@ -401,7 +448,14 @@ async fn show(
         }
     }
 
-    let mut page = Page::new(rules, revision, token, state.https.clone());
+    let mut page = Page::new(
+        rules,
+        revision,
+        token,
+        state.https.clone(),
+        state.security.status(),
+    );
+    page.traffic = store.service_stats();
     page.editor = editor;
     page.remove = remove;
     if missing {
@@ -477,6 +531,7 @@ fn replacement(form: &Submission, mut rules: Vec<Rule>) -> Result<Vec<Rule>, Sav
 async fn submit(
     State(state): State<AppState>,
     Extension(admin): Extension<Admin>,
+    headers: HeaderMap,
     form: Result<Form<Submission>, FormRejection>,
 ) -> Response {
     let Form(form) = match form {
@@ -489,6 +544,9 @@ async fn submit(
     if !matches!(form.action.as_str(), "save" | "toggle" | "remove") {
         return message(StatusCode::BAD_REQUEST, "无法识别操作。");
     }
+    let partial = headers
+        .get("x-ferry-partial")
+        .is_some_and(|value| value == "1");
 
     let Ok(store) = &state.store else {
         return message(
@@ -504,6 +562,14 @@ async fn submit(
             Ok(rules) => match store.replace(rules, &form.revision).await {
                 Ok(()) => {
                     tracing::info!(admin = admin.0, action = %form.action, host = %if form.host.is_empty() { &form.original } else { &form.host }, "Proxy rules updated");
+                    if partial {
+                        return show(
+                            State(state.clone()),
+                            Extension(admin),
+                            Ok(Query(ShowQuery::default())),
+                        )
+                        .await;
+                    }
                     return home_redirect();
                 }
                 Err(err) => err,
@@ -518,7 +584,9 @@ async fn submit(
         revision,
         csrf_token(&state.csrf_key, admin),
         state.https.clone(),
+        state.security.status(),
     );
+    page.traffic = store.service_stats();
     if form.action == "save" {
         page.editor = Some(form.editor());
     }
@@ -622,6 +690,7 @@ mod tests {
             "new-revision".into(),
             "token".into(),
             HttpsStatus::Disabled,
+            None,
         );
         page.editor = Some(form.editor());
         page.error = STALE.into();
