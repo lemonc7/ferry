@@ -20,8 +20,8 @@ use tokio::net::TcpStream;
 
 use crate::{
     https_config::HttpsConfig,
+    limits::{LimitedIo, Limits},
     proxy::{HttpClient, http_client, validate_upstream},
-    traffic::{TrackedIo, Traffic},
 };
 
 const MAX_LIST: usize = 256 * 1024;
@@ -129,7 +129,7 @@ pub(crate) struct Security {
     config: SecurityConfig,
     current: RwLock<Snapshot>,
     client: Option<Result<HttpClient, String>>,
-    pub(crate) traffic: Arc<Traffic>,
+    limits: Arc<Limits>,
 }
 
 impl Security {
@@ -152,7 +152,7 @@ impl Security {
             }
         };
         Self {
-            traffic: Arc::new(Traffic::new(config.requests_per_second)),
+            limits: Arc::new(Limits::new(config.requests_per_second)),
             client: config
                 .enabled()
                 .then(|| http_client().map_err(|_| "无法初始化白名单 HTTPS 客户端。".into())),
@@ -163,23 +163,6 @@ impl Security {
                 error,
             }),
         }
-    }
-
-    pub(crate) fn status(&self) -> Option<String> {
-        let state = self.current.read().expect("security lock poisoned");
-        let status = if let Some(error) = &state.error {
-            format!("{error} 当前拒绝所有业务访问。")
-        } else if !self.config.enabled() {
-            return None;
-        } else if state.fetched.is_some_and(|time| time.elapsed() < MAX_AGE) {
-            format!(
-                "已加载 {} 条 IP / CIDR，每天更新一次。",
-                state.entries.len()
-            )
-        } else {
-            "白名单尚未加载或已过期，当前拒绝所有业务访问。".into()
-        };
-        Some(status)
     }
 
     pub(crate) fn allows(&self, ip: IpAddr) -> bool {
@@ -201,7 +184,7 @@ impl Security {
                     .into_response(),
             );
         }
-        if !self.traffic.allow_request(ip) {
+        if !self.limits.allow_request(ip) {
             return Some(
                 (
                     StatusCode::TOO_MANY_REQUESTS,
@@ -217,17 +200,22 @@ impl Security {
         None
     }
 
-    pub(crate) fn track(
-        self: &Arc<Self>,
+    pub(crate) fn admit_connection(
+        &self,
         tcp: TcpStream,
         peer: SocketAddr,
-    ) -> Option<TrackedIo<TcpStream>> {
-        let guard = self.traffic.acquire(
+    ) -> Option<LimitedIo<TcpStream>> {
+        let guard = self.limits.acquire(
             peer.ip(),
             self.config.connections_per_ip,
             self.config.max_connections,
         )?;
-        Some(TrackedIo::new(tcp, guard))
+        Some(LimitedIo::new(tcp, guard))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_connections(&self) -> usize {
+        self.limits.active_connections()
     }
 
     pub(crate) async fn run(self: Arc<Self>) {
@@ -881,7 +869,6 @@ mod tests {
                             .extension(ConnectInfo(DataConnection {
                                 peer,
                                 server_name: tls.then(|| "test.example.com".into()),
-                                meter: None,
                             }))
                             .body(Body::empty())
                             .unwrap(),
@@ -904,7 +891,6 @@ mod tests {
                             .extension(ConnectInfo(DataConnection {
                                 peer,
                                 server_name: tls.then(|| "test.example.com".into()),
-                                meter: None,
                             }))
                             .body(Body::empty())
                             .unwrap(),

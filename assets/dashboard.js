@@ -21,15 +21,17 @@ function mountDialog() {
   });
 }
 
+function findRuleRow(root, host) {
+  return [...root.querySelectorAll('tr[data-rule-host]')].find(row => row.dataset.ruleHost === host);
+}
+
 function updateSwitch(main, next, host, revision) {
   // A concurrent administrator may have changed other rows after this save.
   // In that case render the full returned snapshot before using its revision.
   const nextRevision = next.querySelector('input[name="revision"]')?.value;
   if (nextRevision !== (BigInt(revision) + 1n).toString()) return false;
-  const findRow = root => [...root.querySelectorAll('[data-traffic-host]')]
-    .find(item => item.dataset.trafficHost === host)?.closest('tr');
-  const row = findRow(main);
-  const updated = findRow(next);
+  const row = findRuleRow(main, host);
+  const updated = findRuleRow(next, host);
   if (!row || !updated) return false;
   const button = row.querySelector('.switch');
   const newButton = updated.querySelector('.switch');
@@ -100,9 +102,8 @@ async function visit(url, options = {}) {
     }
     if (button) button.disabled = disabled;
     if (!document.querySelector('dialog')) {
-      const rows = [...document.querySelectorAll('[data-traffic-host]')];
-      const row = rows.find(item => item.dataset.trafficHost === (options.focusHost || returnHost));
-      const focus = row?.closest('tr').querySelector(options.toggle ? '.switch' : '.service-link');
+      const row = findRuleRow(document, options.focusHost || returnHost);
+      const focus = row?.querySelector(options.toggle ? '.switch' : '.service-link');
       (focus || document.querySelector('.brand'))?.focus({ preventScroll: true });
     }
     window.scrollTo(...position);
@@ -133,7 +134,7 @@ document.addEventListener('click', event => {
   const url = new URL(link.href);
   if (url.origin !== home.origin || url.pathname !== home.pathname || url.hash) return;
   event.preventDefault();
-  const host = link.closest('tr')?.querySelector('[data-traffic-host]')?.dataset.trafficHost;
+  const host = link.closest('tr[data-rule-host]')?.dataset.ruleHost;
   if (host) returnHost = host;
   visit(url.href);
 });
@@ -155,35 +156,3 @@ document.addEventListener('submit', event => {
 });
 
 mountDialog();
-
-// Query the current panel each time: edits can replace it or create the first
-// service after an initially empty list.
-async function updateTraffic() {
-  const traffic = document.querySelector('[data-traffic-url]');
-  if (!document.hidden && traffic?.querySelector('[data-traffic-host]')) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4000);
-    try {
-      const response = await fetch(traffic.dataset.trafficUrl, {
-        cache: 'no-store', credentials: 'same-origin', redirect: 'error',
-        signal: controller.signal,
-      });
-      if (!response.ok) throw new Error('Unable to update traffic');
-      const stats = await response.json();
-      for (const row of traffic.querySelectorAll('[data-traffic-host]')) {
-        const service = stats.services[row.dataset.trafficHost];
-        if (!service) continue;
-        row.querySelector('[data-traffic-connections]').textContent = service.connections;
-        row.querySelector('[data-traffic-uploaded]').textContent = service.uploaded;
-        row.querySelector('[data-traffic-downloaded]').textContent = service.downloaded;
-      }
-      traffic.removeAttribute('title');
-    } catch {
-      traffic.title = '统计暂时无法更新，显示上次数据';
-    } finally {
-      clearTimeout(timeout);
-    }
-  }
-  setTimeout(updateTraffic, 5000);
-}
-setTimeout(updateTraffic, 5000);

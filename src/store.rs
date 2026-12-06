@@ -1,7 +1,6 @@
 use crate::{
     config_io::{read_regular, write_json},
     proxy::{ProxyEngine, ProxyRoute},
-    traffic::{ServiceTraffic, Stats},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -64,7 +63,6 @@ struct Snapshot {
     rules: Vec<Rule>,
     routes: HashMap<String, Arc<ProxyRoute>>,
     revision: u64,
-    traffic: HashMap<String, Arc<ServiceTraffic>>,
 }
 
 pub(crate) struct Store {
@@ -80,10 +78,6 @@ impl Store {
         let rules = read_rules(&file)?;
         // 生成路由
         let routes = engine.compile(&rules).map_err(invalid_data)?;
-        let traffic = rules
-            .iter()
-            .map(|rule| (rule.host.clone(), Arc::new(ServiceTraffic::default())))
-            .collect();
         Ok(Self {
             file,
             engine,
@@ -91,7 +85,6 @@ impl Store {
                 rules,
                 routes,
                 revision: 0,
-                traffic,
             }),
             writer: Mutex::new(()),
         })
@@ -111,25 +104,6 @@ impl Store {
             .routes
             .get(canonical_host)
             .cloned()
-    }
-
-    pub(crate) fn service(&self, host: &str) -> Option<Arc<ServiceTraffic>> {
-        let state = self.current.read().expect("snapshot lock poisoned");
-        state
-            .routes
-            .contains_key(host)
-            .then(|| state.traffic.get(host).cloned())
-            .flatten()
-    }
-
-    pub(crate) fn service_stats(&self) -> HashMap<String, Stats> {
-        self.current
-            .read()
-            .expect("snapshot lock poisoned")
-            .traffic
-            .iter()
-            .map(|(host, stats)| (host.clone(), stats.stats()))
-            .collect()
     }
 
     // 异步保存规则
@@ -160,27 +134,10 @@ impl Store {
             .ok_or_else(|| SaveError::Io(io::Error::other("revision exhausted")))?;
         let routes = self.engine.compile(&rules).map_err(SaveError::Invalid)?;
         write_json(&self.file, &rules, MAX_RULE_FILE).map_err(SaveError::Io)?;
-        let traffic = {
-            let state = self.current.read().expect("snapshot lock poisoned");
-            rules
-                .iter()
-                .map(|rule| {
-                    (
-                        rule.host.clone(),
-                        state
-                            .traffic
-                            .get(&rule.host)
-                            .cloned()
-                            .unwrap_or_else(|| Arc::new(ServiceTraffic::default())),
-                    )
-                })
-                .collect()
-        };
         *self.current.write().expect("snapshot lock poisoned") = Snapshot {
             rules,
             routes,
             revision: next_revision,
-            traffic,
         };
         Ok(())
     }
@@ -287,55 +244,6 @@ mod tests {
         assert_eq!(store.snapshot().1, revision);
         assert!(store.route("old.example.com").is_some());
         assert!(store.route("new.example.com").is_none());
-    }
-
-    #[tokio::test]
-    async fn service_counters_survive_edits_and_disabling_but_reset_on_deletion_or_rename() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            Store::open(dir.path().join("rules.json"), ProxyEngine::new().unwrap()).unwrap(),
-        );
-        store
-            .replace(vec![rule("a.example.com"), rule("b.example.com")], "0")
-            .await
-            .unwrap();
-        let first = store.service("a.example.com").unwrap();
-        let second = store.service("b.example.com").unwrap();
-        assert!(!Arc::ptr_eq(&first, &second));
-        let mut edited = rule("a.example.com");
-        edited.name = "Renamed label".into();
-        edited.upstream = "http://localhost:1234".into();
-        store
-            .replace(vec![edited.clone(), rule("b.example.com")], "1")
-            .await
-            .unwrap();
-        assert!(Arc::ptr_eq(
-            &first,
-            &store.service("a.example.com").unwrap()
-        ));
-        edited.enabled = false;
-        store
-            .replace(vec![edited.clone(), rule("b.example.com")], "2")
-            .await
-            .unwrap();
-        assert!(store.service("a.example.com").is_none());
-        assert!(store.service_stats().contains_key("a.example.com"));
-        edited.enabled = true;
-        store.replace(vec![edited], "3").await.unwrap();
-        assert!(Arc::ptr_eq(
-            &first,
-            &store.service("a.example.com").unwrap()
-        ));
-        assert!(!store.service_stats().contains_key("b.example.com"));
-        store
-            .replace(vec![rule("new.example.com"), rule("b.example.com")], "4")
-            .await
-            .unwrap();
-        assert!(!store.service_stats().contains_key("a.example.com"));
-        assert!(!Arc::ptr_eq(
-            &second,
-            &store.service("b.example.com").unwrap()
-        ));
     }
 
     #[test]

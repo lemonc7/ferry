@@ -31,8 +31,8 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 use crate::{
     config_io::read_regular,
+    limits::{LimitedHttpListener, LimitedIo},
     security::Security,
-    traffic::{ConnectionMeter, HttpListener, TrackedIo},
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -45,7 +45,6 @@ const MAX_PRIVATE_KEY_BYTES: u64 = 64 * 1024;
 pub(crate) struct DataConnection {
     pub peer: SocketAddr,
     pub server_name: Option<String>,
-    pub meter: Option<Arc<ConnectionMeter>>,
 }
 
 impl Connected<IncomingStream<'_, DataListener>> for DataConnection {
@@ -56,27 +55,22 @@ impl Connected<IncomingStream<'_, DataListener>> for DataConnection {
                 DataStream::Tls(tls) => tls.get_ref().1.server_name().map(str::to_owned),
                 DataStream::Http(_) => None,
             },
-            meter: Some(match stream.io() {
-                DataStream::Tls(tls) => tls.get_ref().0.meter(),
-                DataStream::Http(tcp) => tcp.meter(),
-            }),
         }
     }
 }
 
-impl Connected<IncomingStream<'_, HttpListener>> for DataConnection {
-    fn connect_info(stream: IncomingStream<'_, HttpListener>) -> Self {
+impl Connected<IncomingStream<'_, LimitedHttpListener>> for DataConnection {
+    fn connect_info(stream: IncomingStream<'_, LimitedHttpListener>) -> Self {
         Self {
             peer: *stream.remote_addr(),
             server_name: None,
-            meter: Some(stream.io().meter()),
         }
     }
 }
 
 pub(crate) enum DataStream {
-    Tls(Box<TlsStream<TrackedIo<TcpStream>>>),
-    Http(TrackedIo<TcpStream>),
+    Tls(Box<TlsStream<LimitedIo<TcpStream>>>),
+    Http(LimitedIo<TcpStream>),
 }
 
 impl AsyncRead for DataStream {
@@ -224,7 +218,7 @@ impl Listener for DataListener {
                 }, if room => {
                     match result {
                         Ok((tcp, peer)) => {
-                            let Some(tcp) = self.security.track(tcp, peer) else {
+                            let Some(tcp) = self.security.admit_connection(tcp, peer) else {
                                 tokio::task::yield_now().await;
                                 continue;
                             };
@@ -399,7 +393,7 @@ mod tests {
         }
         async fn wait_connections(security: &Security, count: usize) {
             time::timeout(Duration::from_secs(3), async {
-                while security.traffic.connections() != count {
+                while security.active_connections() != count {
                     time::sleep(Duration::from_millis(5)).await;
                 }
             })

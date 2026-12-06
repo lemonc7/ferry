@@ -1,6 +1,6 @@
 [package]
 name = "ferry"
-version = "0.1.5"
+version = "0.2.0"
 authors = ["lemonc7"]
 repository = "https://github.com/lemonc7/ferry"
 edition = "2024"

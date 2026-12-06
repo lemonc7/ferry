@@ -452,16 +452,20 @@ mod tests {
 
     impl Server {
         async fn start(router: Router) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let dir = tempfile::tempdir().unwrap();
             let security = Arc::new(crate::security::Security::open(
                 dir.path().join("https.json"),
             ));
-            let addr = listener.local_addr().unwrap();
-            let listener = crate::traffic::HttpListener {
-                tcp: listener,
-                security: Arc::clone(&security),
-            };
+            Self::start_with_security(router, security).await
+        }
+
+        async fn start_with_security(
+            router: Router,
+            security: Arc<crate::security::Security>,
+        ) -> Self {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let listener = crate::limits::LimitedHttpListener { tcp, security };
             Self(
                 addr,
                 tokio::spawn(async move {
@@ -490,7 +494,6 @@ mod tests {
         DataConnection {
             peer: "192.0.2.10:41234".parse().unwrap(),
             server_name: Some(name.into()),
-            meter: None,
         }
     }
 
@@ -760,7 +763,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn websocket_passes_session_and_subprotocol() {
+    async fn websocket_passes_session_and_subprotocol_and_holds_connection_slot() {
         use tokio_tungstenite::{
             connect_async,
             tungstenite::{Message, client::IntoClientRequest},
@@ -787,23 +790,30 @@ mod tests {
             .replace(vec![rule(HOST, &upstream.origin())], "0")
             .await
             .unwrap();
-        let service = store.service(HOST).unwrap();
+        let security = crate::security::Security::for_test(
+            dir.path().join("https.json"),
+            crate::security::SecurityConfig {
+                connections_per_ip: 1,
+                ..Default::default()
+            },
+        );
         let state = crate::DataState {
             store,
             port: 443,
-            security: Arc::new(crate::security::Security::open(
-                dir.path().join("https.json"),
-            )),
+            security: Arc::clone(&security),
         };
-        let proxy = Server::start(Router::new().fallback(
-            move |ConnectInfo(mut connection): ConnectInfo<DataConnection>, req: Request| {
-                let state = state.clone();
-                async move {
-                    connection.server_name = Some(HOST.into());
-                    crate::data_request(State(state), ConnectInfo(connection), req).await
-                }
-            },
-        ))
+        let proxy = Server::start_with_security(
+            Router::new().fallback(
+                move |ConnectInfo(mut connection): ConnectInfo<DataConnection>, req: Request| {
+                    let state = state.clone();
+                    async move {
+                        connection.server_name = Some(HOST.into());
+                        crate::data_request(State(state), ConnectInfo(connection), req).await
+                    }
+                },
+            ),
+            Arc::clone(&security),
+        )
         .await;
         let mut req = format!("ws://{}/socket", proxy.0)
             .into_client_request()
@@ -817,8 +827,7 @@ mod tests {
         let (mut socket, response) = timeout(LIMIT, connect_async(req)).await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
         assert_eq!(response.headers()["sec-websocket-protocol"], "echo");
-        let before = service.stats();
-        assert_eq!(before.connections, 1);
+        assert_eq!(security.active_connections(), 1);
         socket.send(Message::text("hello")).await.unwrap();
         let message = timeout(LIMIT, socket.next())
             .await
@@ -826,13 +835,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(message, Message::text("hello"));
-        let after = service.stats();
-        assert_eq!(after.connections, 1);
-        assert!(after.uploaded > before.uploaded);
-        assert!(after.downloaded > before.downloaded);
+        assert_eq!(security.active_connections(), 1);
         drop(socket);
         timeout(LIMIT, async {
-            while service.stats().connections != 0 {
+            while security.active_connections() != 0 {
                 tokio::task::yield_now().await;
             }
         })

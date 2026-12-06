@@ -5,16 +5,15 @@ mod fnos_certs;
 mod gateway;
 mod http_redirect;
 mod https_config;
+mod limits;
 mod proxy;
 mod security;
 mod store;
 mod tls;
-mod traffic;
 
 use axum::{
     Router,
     extract::{ConnectInfo, Request, State},
-    response::IntoResponse,
     serve::Listener,
 };
 use gateway::Gateway;
@@ -44,7 +43,6 @@ pub(crate) struct AppState {
     pub(crate) store: Result<Arc<Store>, Arc<str>>,
     pub(crate) csrf_key: [u8; 32],
     pub(crate) https: HttpsStatus,
-    pub(crate) security: Arc<security::Security>,
 }
 
 #[derive(Clone)]
@@ -63,7 +61,7 @@ struct DataState {
 
 struct DataListeners {
     tls: tls::DataListener,
-    http: Option<traffic::HttpListener>,
+    http: Option<limits::LimitedHttpListener>,
     port: u16,
 }
 
@@ -80,9 +78,6 @@ async fn data_request(
     ConnectInfo(connection): ConnectInfo<tls::DataConnection>,
     req: Request,
 ) -> axum::response::Response {
-    if let Some(response) = attribute_connection(&req, &connection, &state.store) {
-        return response;
-    }
     if let Some(denial) = state.security.denial(connection.peer.ip()) {
         return denial;
     }
@@ -91,24 +86,6 @@ async fn data_request(
     } else {
         http_redirect::respond(req, &state.store, state.port)
     }
-}
-
-fn attribute_connection(
-    req: &Request,
-    connection: &tls::DataConnection,
-    store: &Store,
-) -> Option<axum::response::Response> {
-    let meter = connection.meter.as_ref()?;
-    let (host, _) = proxy::request_host(req.headers())?;
-    if connection
-        .server_name
-        .as_ref()
-        .is_some_and(|name| !host.eq_ignore_ascii_case(name))
-    {
-        return None;
-    }
-    let service = store.service(&host)?;
-    (!meter.bind(service)).then(|| axum::http::StatusCode::MISDIRECTED_REQUEST.into_response())
 }
 
 #[tokio::main]
@@ -193,7 +170,6 @@ async fn run() -> io::Result<()> {
         store,
         csrf_key,
         https,
-        security: Arc::clone(&security),
     });
     let (stop, stopped) = watch::channel(());
     let stopped_data = stopped.clone();
@@ -295,7 +271,7 @@ async fn bind_data_listeners(
         let tcp = TcpListener::bind(addr).await.map_err(|err| {
             io::Error::new(err.kind(), format!("HTTP redirect listener {addr}: {err}"))
         })?;
-        Some(traffic::HttpListener {
+        Some(limits::LimitedHttpListener {
             tcp,
             security: Arc::clone(&security),
         })

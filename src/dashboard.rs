@@ -21,7 +21,6 @@ use crate::{
     APP_PREFIX, AppState, HttpsStatus,
     gateway::{self, Admin},
     store::{INVALID_HOST, Rule, SaveError, canonical_host},
-    traffic::{Stats, format_bytes},
 };
 
 const STALE: &str = "规则列表已有更新。请从下方列表重新打开规则，确认最新配置后再提交。";
@@ -31,7 +30,6 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(&home(), get(show))
         .route(&manage(), post(submit))
-        .route(&format!("{APP_PREFIX}/traffic"), get(traffic_stats))
         .route(&stylesheet_path(), get(stylesheet))
         .route(&format!("{APP_PREFIX}/assets/app.js"), get(script))
         .route(&format!("{APP_PREFIX}/assets/icon.png"), get(icon))
@@ -98,8 +96,6 @@ struct Page {
     stale: bool,
     error: String,
     rules_error: Option<std::sync::Arc<str>>,
-    security_status: Option<String>,
-    traffic: std::collections::HashMap<String, Stats>,
 }
 
 struct Editor {
@@ -108,13 +104,7 @@ struct Editor {
 }
 
 impl Page {
-    fn new(
-        rules: Vec<Rule>,
-        revision: String,
-        csrf: String,
-        https: HttpsStatus,
-        security_status: Option<String>,
-    ) -> Self {
+    fn new(rules: Vec<Rule>, revision: String, csrf: String, https: HttpsStatus) -> Self {
         Self {
             home: home(),
             manage: manage(),
@@ -128,8 +118,6 @@ impl Page {
             stale: false,
             error: String::new(),
             rules_error: None,
-            security_status,
-            traffic: Default::default(),
         }
     }
 
@@ -165,9 +153,6 @@ impl Page {
                         if page.rules_error.is_none() {
                             (list_view(cx, page))
                         }
-                        if let Some(status) = &page.security_status {
-                            <p class="security-status muted">(status.as_str())</p>
-                        }
                         if let Some(draft) = &page.editor {
                             (editor_view(cx, page, draft))
                         } else if let Some(row) = &page.remove {
@@ -194,24 +179,6 @@ impl Page {
 
 fn home_redirect() -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Redirect::to(&home())).into_response()
-}
-
-async fn traffic_stats(State(state): State<AppState>) -> Response {
-    let Ok(store) = state.store else {
-        return message(StatusCode::SERVICE_UNAVAILABLE, "规则尚未加载。");
-    };
-    let services: serde_json::Map<_, _> = store.service_stats().into_iter().map(|(host, stats)| (host,
-        serde_json::json!({ "connections": stats.connections, "uploaded": format_bytes(stats.uploaded), "downloaded": format_bytes(stats.downloaded) })
-    )).collect();
-    (
-        [
-            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        serde_json::json!({ "services": services }).to_string(),
-    )
-        .into_response()
 }
 
 fn html_response(status: StatusCode, body: String) -> Response {
@@ -296,7 +263,7 @@ fn tokens<'a>(cx: &'a Cx, page: &'a Page, original: &'a str) -> topcoat::view::B
 
 fn list_view<'a>(cx: &'a Cx, page: &'a Page) -> topcoat::view::BoxView<'a> {
     view! {
-        <section class="rules-panel" aria-label="代理服务" data-traffic-url=(format!("{APP_PREFIX}/traffic"))>
+        <section class="rules-panel" aria-label="代理服务">
             if page.rows.is_empty() {
                 <div class="empty"><p>"暂无服务"</p></div>
             } else {
@@ -323,16 +290,10 @@ fn row_view<'a>(cx: &'a Cx, page: &'a Page, rule: &'a Rule) -> topcoat::view::Bo
         }
         _ => None,
     };
-    let stats = page.traffic.get(&rule.host).copied().unwrap_or_default();
     view! {
-        <tr>
+        <tr data-rule-host=(rule.host.as_str())>
             <th scope="row" class="service-cell">
                 <a class="service-link" href=(format!("{}?edit={}", page.home, rule.host))>(rule.name.as_str())</a>
-                <div class="service-traffic" data-traffic-host=(rule.host.as_str())>
-                    <span class="traffic-item connection-count" title="当前连接数"><span aria-hidden="true">"⇄"</span><span class="sr-only">"当前连接数 "</span><span data-traffic-connections="">(stats.connections)</span></span>
-                    <span class="traffic-item" title="累计上传：客户端 → Ferry"><span aria-hidden="true">"↑"</span><span class="sr-only">"累计上传 "</span><span data-traffic-uploaded="">(format_bytes(stats.uploaded))</span></span>
-                    <span class="traffic-item" title="累计下载：Ferry → 客户端"><span aria-hidden="true">"↓"</span><span class="sr-only">"累计下载 "</span><span data-traffic-downloaded="">(format_bytes(stats.downloaded))</span></span>
-                </div>
             </th>
             <td class="domain-cell">
                 if let Some(url) = &url {
@@ -408,13 +369,7 @@ async fn show(
     let store = match &state.store {
         Ok(store) => store,
         Err(reason) => {
-            let mut page = Page::new(
-                vec![],
-                String::new(),
-                token,
-                state.https.clone(),
-                state.security.status(),
-            );
+            let mut page = Page::new(vec![], String::new(), token, state.https.clone());
             page.rules_error = Some(reason.clone());
             return page.render_status(StatusCode::OK).await;
         }
@@ -448,14 +403,7 @@ async fn show(
         }
     }
 
-    let mut page = Page::new(
-        rules,
-        revision,
-        token,
-        state.https.clone(),
-        state.security.status(),
-    );
-    page.traffic = store.service_stats();
+    let mut page = Page::new(rules, revision, token, state.https.clone());
     page.editor = editor;
     page.remove = remove;
     if missing {
@@ -584,9 +532,7 @@ async fn submit(
         revision,
         csrf_token(&state.csrf_key, admin),
         state.https.clone(),
-        state.security.status(),
     );
-    page.traffic = store.service_stats();
     if form.action == "save" {
         page.editor = Some(form.editor());
     }
@@ -690,7 +636,6 @@ mod tests {
             "new-revision".into(),
             "token".into(),
             HttpsStatus::Disabled,
-            None,
         );
         page.editor = Some(form.editor());
         page.error = STALE.into();

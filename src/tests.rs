@@ -14,7 +14,6 @@ fn state(dir: &std::path::Path) -> AppState {
         )),
         csrf_key: [12; 32],
         https: HttpsStatus::Disabled,
-        security: Arc::new(security::Security::open(dir.join("https.json"))),
     }
 }
 
@@ -35,7 +34,6 @@ async fn administrator_is_required_on_all_mounted_routes() {
         ("GET", "/app/ferry/assets/icon.png"),
         ("GET", "/app/ferry/assets/app.js"),
         ("POST", "/app/ferry/manage"),
-        ("GET", "/app/ferry/traffic"),
     ] {
         for identity in [None, Some("false"), Some("true,false")] {
             let mut request = Request::builder().method(method).uri(path);
@@ -76,7 +74,6 @@ async fn dashboard_has_no_security_editor_and_no_security_write_endpoint() {
     ] {
         assert!(!html.contains(removed), "{removed}");
     }
-    assert!(!html.contains("traffic-panel"));
     let response = router
         .oneshot(
             admin_request("/app/ferry/security")
@@ -94,7 +91,7 @@ async fn dashboard_has_no_security_editor_and_no_security_write_endpoint() {
 #[tokio::test]
 async fn request_rate_is_shared_across_hosts_and_uses_the_socket_ip_on_every_entry() {
     let dir = tempfile::tempdir().unwrap();
-    security::Security::for_test(
+    let security = security::Security::for_test(
         dir.path().join("https.json"),
         security::SecurityConfig {
             requests_per_second: 1,
@@ -105,7 +102,7 @@ async fn request_rate_is_shared_across_hosts_and_uses_the_socket_ip_on_every_ent
     let state = DataState {
         store: management.store.as_ref().unwrap().clone(),
         port: 443,
-        security: management.security.clone(),
+        security,
     };
     for (index, tls) in [true, false].into_iter().enumerate() {
         let router = proxy_app(state.clone());
@@ -125,7 +122,6 @@ async fn request_rate_is_shared_across_hosts_and_uses_the_socket_ip_on_every_ent
                         .extension(ConnectInfo(tls::DataConnection {
                             peer,
                             server_name: tls.then(|| host.into()),
-                            meter: None,
                         }))
                         .body(Body::empty())
                         .unwrap(),
@@ -142,11 +138,7 @@ async fn request_rate_is_shared_across_hosts_and_uses_the_socket_ip_on_every_ent
     // Exhausted business quotas never restrict the administrator routes.
     assert_eq!(
         app(management)
-            .oneshot(
-                admin_request("/app/ferry/traffic")
-                    .body(Body::empty())
-                    .unwrap()
-            )
+            .oneshot(admin_request("/app/ferry/").body(Body::empty()).unwrap())
             .await
             .unwrap()
             .status(),
@@ -155,14 +147,14 @@ async fn request_rate_is_shared_across_hosts_and_uses_the_socket_ip_on_every_ent
 }
 
 #[tokio::test]
-async fn actual_tcp_connections_are_limited_counted_and_released_and_traffic_excludes_management() {
+async fn tcp_connection_limit_rejects_extra_sockets_and_releases_closed_connections() {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     };
     async fn wait_connections(security: &security::Security, count: usize) {
         tokio::time::timeout(Duration::from_secs(3), async {
-            while security.traffic.connections() != count {
+            while security.active_connections() != count {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -170,43 +162,33 @@ async fn actual_tcp_connections_are_limited_counted_and_released_and_traffic_exc
         .unwrap();
     }
     let dir = tempfile::tempdir().unwrap();
-    security::Security::for_test(
+    let security = security::Security::for_test(
         dir.path().join("https.json"),
         security::SecurityConfig {
             connections_per_ip: 1,
             ..Default::default()
         },
     );
-    let management = state(dir.path());
-    let security = management.security.clone();
-    let store = management.store.as_ref().unwrap().clone();
+    let store = state(dir.path()).store.unwrap();
     store
         .replace(
-            vec![
-                store::Rule {
-                    name: "Test".into(),
-                    host: "test.example.com".into(),
-                    upstream: "http://127.0.0.1:1".into(),
-                    enabled: true,
-                },
-                store::Rule {
-                    name: "Second".into(),
-                    host: "second.example.com".into(),
-                    upstream: "http://127.0.0.1:1".into(),
-                    enabled: true,
-                },
-            ],
+            vec![store::Rule {
+                name: "Test".into(),
+                host: "test.example.com".into(),
+                upstream: "http://127.0.0.1:1".into(),
+                enabled: true,
+            }],
             "0",
         )
         .await
         .unwrap();
-    let listener = traffic::HttpListener {
+    let listener = limits::LimitedHttpListener {
         tcp: TcpListener::bind("127.0.0.1:0").await.unwrap(),
         security: security.clone(),
     };
     let addr = listener.local_addr().unwrap();
     let state = DataState {
-        store: store.clone(),
+        store,
         port: 443,
         security: security.clone(),
     };
@@ -225,13 +207,15 @@ async fn actual_tcp_connections_are_limited_counted_and_released_and_traffic_exc
         .await
         .unwrap();
     assert!(matches!(result, Ok(0)) || result.is_err());
-    assert_eq!(security.traffic.connections(), 1);
+    assert_eq!(security.active_connections(), 1);
     drop(first);
     wait_connections(&security, 0).await;
 
     let mut client = TcpStream::connect(addr).await.unwrap();
-    let request = b"GET /ok HTTP/1.1\r\nHost: test.example.com\r\n\r\n";
-    client.write_all(request).await.unwrap();
+    client
+        .write_all(b"GET /ok HTTP/1.1\r\nHost: test.example.com\r\n\r\n")
+        .await
+        .unwrap();
     let mut response = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut response))
         .await
@@ -239,75 +223,6 @@ async fn actual_tcp_connections_are_limited_counted_and_released_and_traffic_exc
         .unwrap();
     assert!(response.starts_with(b"HTTP/1.1 307"));
     wait_connections(&security, 0).await;
-    let stats = store.service_stats()["test.example.com"];
-    assert_eq!(stats.uploaded, request.len() as u64);
-    assert_eq!(stats.downloaded, response.len() as u64);
-    assert_eq!(store.service_stats()["second.example.com"].uploaded, 0);
-    let mut second = TcpStream::connect(addr).await.unwrap();
-    let request = b"GET /second?q=1 HTTP/1.1\r\nHost: second.example.com\r\n\r\n";
-    second.write_all(request).await.unwrap();
-    let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(3), second.read_to_end(&mut response))
-        .await
-        .unwrap()
-        .unwrap();
-    wait_connections(&security, 0).await;
-    assert_eq!(
-        store.service_stats()["second.example.com"].uploaded,
-        request.len() as u64
-    );
-    assert_eq!(
-        store.service_stats()["second.example.com"].downloaded,
-        response.len() as u64
-    );
-    assert_eq!(
-        store.service_stats()["test.example.com"].uploaded,
-        stats.uploaded
-    );
-    assert_eq!(
-        store.service_stats()["test.example.com"].downloaded,
-        stats.downloaded
-    );
-
-    let router = app(management);
-    let response = router
-        .clone()
-        .oneshot(
-            admin_request("/app/ferry/traffic")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    assert!(
-        response.headers()[header::CONTENT_TYPE]
-            .to_str()
-            .unwrap()
-            .starts_with("application/json")
-    );
-    let json: serde_json::Value = serde_json::from_str(&read_html(response).await).unwrap();
-    assert_eq!(json["services"]["test.example.com"]["connections"], 0);
-    assert_eq!(
-        json["services"]["test.example.com"]["uploaded"],
-        traffic::format_bytes(stats.uploaded)
-    );
-    assert_eq!(
-        json["services"]["test.example.com"]["downloaded"],
-        traffic::format_bytes(stats.downloaded)
-    );
-    let html = dashboard(&router, "/app/ferry/").await;
-    assert!(html.contains("data-traffic-connections"));
-    assert!(html.contains("累计上传"));
-    assert!(!html.contains("traffic-note"));
-    assert_eq!(
-        store.service_stats()["test.example.com"].uploaded,
-        stats.uploaded
-    );
-    assert_eq!(
-        store.service_stats()["test.example.com"].downloaded,
-        stats.downloaded
-    );
     task.abort();
 }
 
@@ -347,6 +262,7 @@ async fn management_router_has_no_data_routes_or_legacy_rules_api() {
         "/app/ferry/p/local/",
         "/app/ferry/p/local/path",
         "/app/ferry/api/rules",
+        "/app/ferry/traffic",
         "/app/ferry/https",
     ] {
         let response = router
@@ -364,8 +280,15 @@ async fn management_router_has_no_data_routes_or_legacy_rules_api() {
 }
 
 #[tokio::test]
-async fn service_list_shows_statistics_below_the_service_name_with_only_four_columns() {
+async fn dashboard_shows_four_service_columns_without_traffic_or_allowlist_status() {
     let dir = tempfile::tempdir().unwrap();
+    security::Security::for_test(
+        dir.path().join("https.json"),
+        security::SecurityConfig {
+            url: "https://example.test/list".into(),
+            ..Default::default()
+        },
+    );
     let mut state = state(dir.path());
     state.https = HttpsStatus::Listening("0.0.0.0:443".parse().unwrap());
     state
@@ -404,6 +327,7 @@ async fn service_list_shows_statistics_below_the_service_name_with_only_four_col
     assert!(html.contains("role=\"switch\""));
     assert!(html.contains("aria-checked=\"true\""));
     assert!(html.contains("?edit=media.example.com"));
+    assert!(html.contains("data-rule-host=\"media.example.com\""));
     for removed in [
         "运行中",
         "自动跳转",
@@ -412,6 +336,14 @@ async fn service_list_shows_statistics_below_the_service_name_with_only_four_col
         "lemonc7",
         "role=\"status\"",
         "message success",
+        "data-traffic-",
+        "service-traffic",
+        "当前连接数",
+        "累计上传",
+        "累计下载",
+        "security-status",
+        "白名单尚未加载",
+        "IP / CIDR",
     ] {
         assert!(!html.contains(removed), "unexpected {removed}");
     }
@@ -714,7 +646,6 @@ async fn redirects_use_one_configured_port_for_all_enabled_hosts() {
                 .extension(ConnectInfo(tls::DataConnection {
                     peer: "127.0.0.1:1234".parse().unwrap(),
                     server_name: None,
-                    meter: None,
                 }))
                 .body(Body::empty())
                 .unwrap()
