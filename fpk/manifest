@@ -1,5 +1,5 @@
 appname = ferry
-version = 0.1.3
+version = 0.1.4
 display_name = Ferry
 desc = 从飞牛桌面配置域名，将 HTTPS 站点反向代理到 NAS 和局域网服务
 platform = x86

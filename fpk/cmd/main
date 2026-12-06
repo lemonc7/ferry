@@ -3,11 +3,15 @@
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
+# Capture lifecycle-tool failures as well as our own messages. Open the log
+# while still root; the package user inherits stderr after setpriv and must
+# not reopen the root-owned temporary file. The service has its own log below.
+if [ "$(id -u)" = '0' ] && [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    exec 2>> "$TRIM_TEMP_LOGFILE"
+fi
+
 fail() {
     printf '%s\n' "$1" >&2
-    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
-        printf '%s\n' "$1" >> "$TRIM_TEMP_LOGFILE"
-    fi
     exit 1
 }
 

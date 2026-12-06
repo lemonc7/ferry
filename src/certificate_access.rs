@@ -499,6 +499,72 @@ mod tests {
     }
 
     #[test]
+    fn startup_tool_failures_reach_the_application_center_after_certificate_preparation() {
+        for (failure, expected) in [
+            ("privilege", "setpriv: permission denied"),
+            ("lock", "flock: permission denied"),
+        ] {
+            let fixture = Lifecycle::new();
+            let root = fixture.temp.path();
+            let tools = root.join("tools");
+            fs::create_dir(&tools).unwrap();
+            let script = include_str!("../fpk/cmd/main").replace(
+                "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                &format!("PATH={}:\"$PATH\"", tools.display()),
+            );
+            fs::write(root.join("cmd/main"), script).unwrap();
+            for (name, script) in [
+                (
+                    "id",
+                    "#!/bin/sh\nif [ \"${2:-}\" = ferry ] || [ \"${TEST_DROPPED:-}\" = 1 ]; then echo 1001; else echo 0; fi\n",
+                ),
+                (
+                    "setpriv",
+                    "#!/bin/sh\nif [ \"$START_FAILURE\" = privilege ]; then echo 'setpriv: permission denied' >&2; exit 1; fi\nexport TEST_DROPPED=1\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in --*) shift ;; *) exec \"$@\" ;; esac; done\nexit 1\n",
+                ),
+                ("start-stop-daemon", "#!/bin/sh\nexit 3\n"),
+                (
+                    "flock",
+                    "#!/bin/sh\necho 'flock: permission denied' >&2\nexit 1\n",
+                ),
+            ] {
+                let path = tools.join(name);
+                fs::write(&path, script).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            for (name, script) in [
+                ("ferry", "#!/bin/sh\nexit 1\n"),
+                (
+                    "certificate",
+                    "#!/bin/sh\necho 'Certificate access prepared' >&2\n",
+                ),
+            ] {
+                let path = root.join("cmd").join(name);
+                fs::write(&path, script).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let log = root.join("application-center.log");
+            let output = fixture
+                .command("main")
+                .arg("start")
+                .env("TRIM_USERNAME", "ferry")
+                .env("TRIM_GROUPNAME", "ferry")
+                .env("TRIM_TEMP_LOGFILE", &log)
+                .env("START_FAILURE", failure)
+                .env_remove("TEST_DROPPED")
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let log = fs::read_to_string(log).unwrap();
+            assert_eq!(log.matches("Certificate access prepared").count(), 1);
+            assert_eq!(log.matches(expected).count(), 1, "{log}");
+            if failure == "lock" {
+                assert_eq!(log.matches("无法取得服务启停锁。").count(), 1, "{log}");
+            }
+        }
+    }
+
+    #[test]
     fn configuration_restarts_only_running_services_after_successful_save() {
         for (status, configure, success, expected) in [
             ("0", "0", true, "status\nconfigure\nstop\nstart\n"),
